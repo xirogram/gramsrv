@@ -961,6 +961,11 @@ type ChannelMessage struct {
 	Factcheck           []byte
 }
 
+type ChannelMessageIDCounter struct {
+	ChannelID int64
+	NextID    int64
+}
+
 type ChannelMessageMedium struct {
 	ChannelID   int64
 	ID          int32
@@ -1379,6 +1384,18 @@ type CustomVerificationRequest struct {
 	ApprovedAt           pgtype.Timestamptz
 	RejectedAt           pgtype.Timestamptz
 	Version              int64
+}
+
+type DevicePushToken struct {
+	TokenType  int32
+	Token      string
+	UserID     int64
+	Secret     []byte
+	AppSandbox bool
+	NoMuted    bool
+	OtherUids  []int64
+	CreatedAt  pgtype.Timestamptz
+	UpdatedAt  pgtype.Timestamptz
 }
 
 type Dialog struct {
@@ -1943,6 +1960,28 @@ type ModerationReportItem struct {
 	EvidenceHash          []byte
 }
 
+type NameAuction struct {
+	ID                int64
+	Kind              string
+	Name              string
+	MinBidNanoton     int64
+	HighestBidNanoton int64
+	HighestBidder     string
+	OwnerAddress      string
+	EndsAt            pgtype.Timestamptz
+	Settled           bool
+	SettledAt         pgtype.Timestamptz
+	CreatedAt         pgtype.Timestamptz
+}
+
+type NameAuctionBid struct {
+	ID            int64
+	AuctionID     int64
+	BidderAddress string
+	AmountNanoton int64
+	Date          pgtype.Timestamptz
+}
+
 type NotifySetting struct {
 	OwnerUserID       int64
 	ScopeKind         string
@@ -1967,6 +2006,28 @@ type PasskeyCredential struct {
 	Transports   []string
 	CreatedAt    pgtype.Timestamptz
 	LastUsedAt   pgtype.Timestamptz
+}
+
+type PaymentIntent struct {
+	Token               string
+	FormID              int64
+	BuyerUserID         int64
+	Product             string
+	Provider            string
+	ProviderPaymentID   string
+	PayUrl              string
+	DisplayCurrency     string
+	DisplayAmount       int64
+	ChargeCurrency      string
+	ChargeAmount        string
+	Status              string
+	CreatedAt           int64
+	ExpiresAt           int64
+	PaidAt              int64
+	SettledAt           int64
+	SettleAttempts      int32
+	NeedsAttention      bool
+	CryptoAmountNanoton int64
 }
 
 type PeerMainTab struct {
@@ -2740,6 +2801,7 @@ type StarGiftOffer struct {
 	ResolvedAt         int32
 	BalanceAfter       int64
 	ResolutionNotified bool
+	Onchain            bool
 }
 
 type StarGiftPatternDocumentRepair struct {
@@ -2963,6 +3025,14 @@ type StarsTransaction struct {
 	PremiumPaymentIntentID *int64
 	PremiumRecipientUserID *int64
 	PremiumMonths          *int32
+}
+
+type StartingGrantClaim struct {
+	ID          int64
+	Kind        string
+	Fingerprint string
+	UserID      int64
+	ClaimedAt   pgtype.Timestamptz
 }
 
 type StickerSet struct {
@@ -3210,6 +3280,41 @@ type TonBalance struct {
 	UpdatedAt      pgtype.Timestamptz
 }
 
+type TonConnectRequest struct {
+	SessionID       int64
+	MsgID           int32
+	AppRequestID    string
+	Body            []byte
+	ExpiresAt       pgtype.Timestamptz
+	Topic           string
+	TraceID         string
+	State           string
+	ChallengeAnswer []byte
+	Response        []byte
+	CreatedAt       pgtype.Timestamptz
+}
+
+type TonConnectSession struct {
+	ID              int64
+	UserID          int64
+	DappClientID    string
+	ClientID        string
+	Nonce           []byte
+	ManifestUrl     string
+	ManifestName    string
+	ManifestIconUrl string
+	ManifestError   int32
+	Pending         bool
+	Closing         bool
+	Closed          bool
+	EventID         int64
+	Challenge       []byte
+	PublicKey       []byte
+	Address         string
+	CreatedAt       pgtype.Timestamptz
+	Date            pgtype.Timestamptz
+}
+
 type TonTransaction struct {
 	ID            int64
 	UserID        int64
@@ -3220,6 +3325,7 @@ type TonTransaction struct {
 	GiftID        *int64
 	Date          int32
 	Comment       string
+	CommandKey    string
 }
 
 type UniqueStarGift struct {
@@ -3388,6 +3494,12 @@ type UserSavedReactionTag struct {
 	UpdatedAt     pgtype.Timestamptz
 }
 
+type UserSignupIp struct {
+	UserID    int64
+	Ip        string
+	CreatedAt pgtype.Timestamptz
+}
+
 type UserStickerCollection struct {
 	OwnerUserID int64
 	Kind        string
@@ -3519,6 +3631,20 @@ type VerificationNotificationOutbox struct {
 	DeliveredAt     pgtype.Timestamptz
 	LastError       string
 	CreatedAt       pgtype.Timestamptz
+}
+
+type WalletChainTransaction struct {
+	ID            int64
+	UserID        int64
+	RandomID      int64
+	MsgHash       string
+	PeerUserID    int64
+	PeerAddress   string
+	Comment       string
+	AmountNanoton int64
+	Incoming      bool
+	Date          int32
+	CreatedAt     pgtype.Timestamptz
 }
 
 type WalletGiftTransfer struct {

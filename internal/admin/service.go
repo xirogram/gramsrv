@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"telesrv/internal/app/giftpack"
+	nameauctionapp "telesrv/internal/app/nameauction"
 	"telesrv/internal/domain"
 	"telesrv/internal/officialgifts"
 )
@@ -57,6 +58,7 @@ const (
 	ActionRevokeSessions          = "account.revoke_sessions"
 	ActionDeletePrivateMessages   = "messages.delete_private_messages"
 	ActionDeletePrivateHistory    = "messages.delete_private_history"
+	ActionPurgeStorageOrphans     = "storage.purge_orphans"
 	ActionImportStarGift          = "gifts.import"
 	ActionImportGiftPack          = "gifts.pack.import"
 	ActionImportOfficialStarGift  = "gifts.official.import"
@@ -381,6 +383,23 @@ type AvatarResolver interface {
 	SetCurrentProfilePhotoKind(ctx context.Context, ownerType domain.PeerType, ownerID int64, kind domain.ProfilePhotoKind, photoID int64, date int) (domain.Photo, bool, error)
 }
 
+// StorageMaintenance reconciles the on-disk blob tree against file_blobs and
+// reclaims only objects with no reference. StorageOrphanReport is read-only;
+// PurgeStorageOrphans removes local disk bytes and never writes the database.
+type StorageMaintenance interface {
+	StorageOrphanReport(ctx context.Context, maxObjects int) (domain.StorageOrphanReport, error)
+	PurgeStorageOrphans(ctx context.Context, objectKeys []string, dryRun bool, batchSize int) (domain.PurgeStorageOrphansResult, error)
+}
+
+// PurgeStorageOrphansRequest is the storage.manage cleanup request. It embeds
+// CommandMeta so the purge lands in the audit log with an actor, reason and
+// dry-run flag.
+type PurgeStorageOrphansRequest struct {
+	CommandMeta
+	ObjectKeys []string `json:"object_keys"`
+	BatchSize  int      `json:"batch_size"`
+}
+
 // BotService creates bot accounts on behalf of the admin. It mirrors the
 // owner-scoped /newbot flow: a bot is a users row (is_bot=true) plus a bots row
 // owned by ownerUserID, and the returned token is shown once to the operator.
@@ -388,6 +407,12 @@ type BotService interface {
 	CreateBot(ctx context.Context, ownerUserID int64, name, username string) (domain.User, string, error)
 	DeleteBot(ctx context.Context, botUserID int64) (domain.User, error)
 	AdminExportBotToken(ctx context.Context, botUserID int64) (string, error)
+}
+
+// BotOwnerLister lists the bots a user owns, so an account freeze can cascade
+// to them (see SetAccountFrozen).
+type BotOwnerLister interface {
+	ListBotsByOwner(ctx context.Context, ownerUserID int64) ([]domain.BotProfile, error)
 }
 
 // EmojiService renders custom-emoji document animations for the admin emoji
@@ -448,6 +473,18 @@ type CollectibleUsernamesService interface {
 	Collectible(ctx context.Context, username string) (domain.CollectibleUsername, error)
 	List(ctx context.Context, filter domain.CollectibleUsernameFilter) ([]domain.CollectibleUsername, error)
 	Transfers(ctx context.Context, collectibleID int64, limit int) ([]domain.CollectibleUsernameTransfer, error)
+}
+
+// NameAuctionsService is the operator-facing slice of the collectible name
+// auction engine (usernames and +888 numbers). Auctions are held on the chain;
+// this only drives and inspects them.
+type NameAuctionsService interface {
+	Open(ctx context.Context, req nameauctionapp.OpenRequest) (domain.NameAuction, error)
+	Bid(ctx context.Context, auctionID int64, bidderAddress string, amount int64) (domain.NameAuction, error)
+	Settle(ctx context.Context, auctionID int64) (domain.NameAuction, error)
+	Info(ctx context.Context, auctionID int64) (domain.NameAuction, bool, error)
+	List(ctx context.Context, kind domain.NameAuctionKind, limit int) ([]domain.NameAuction, error)
+	Bids(ctx context.Context, auctionID int64, limit int) ([]domain.NameAuctionBid, error)
 }
 
 type CollectiblePhonesService interface {
@@ -513,12 +550,14 @@ type Dependencies struct {
 	GiftGranter             GiftGranter
 	OfficialGifts           OfficialGiftsSource
 	Bots                    BotService
+	BotsOwned               BotOwnerLister
 	Broadcast               BroadcastService
 	Emoji                   EmojiService
 	StickerSets             StickerSetsService
 	GifCatalog              GifCatalogService
 	Moderation              ModerationService
 	Usernames               CollectibleUsernamesService
+	NameAuctions            NameAuctionsService
 	CollectiblePhones       CollectiblePhonesService
 	Rating                  AccountRatingService
 	Verification            VerificationService
@@ -529,7 +568,10 @@ type Dependencies struct {
 	UniqueGifts     UniqueGiftWalletStore
 	TonDNS          TonDNSResolver
 	UsernameWallets UsernameWalletLookup
-	Now             func() time.Time
+	// StorageMaintenance backs the read-only storage orphan report and the
+	// storage.manage purge. Nil hides both.
+	StorageMaintenance StorageMaintenance
+	Now                func() time.Time
 }
 
 type Service struct {
@@ -557,12 +599,14 @@ type Service struct {
 	giftGranter             GiftGranter
 	officialGifts           OfficialGiftsSource
 	bots                    BotService
+	botsOwned               BotOwnerLister
 	broadcast               BroadcastService
 	emoji                   EmojiService
 	stickerSets             StickerSetsService
 	gifCatalog              GifCatalogService
 	moderation              ModerationService
 	usernames               CollectibleUsernamesService
+	nameAuctions            NameAuctionsService
 	collectiblePhones       CollectiblePhonesService
 	rating                  AccountRatingService
 	verification            VerificationService
@@ -571,6 +615,7 @@ type Service struct {
 	uniqueGifts             UniqueGiftWalletStore
 	tonDNS                  TonDNSResolver
 	usernameWallets         UsernameWalletLookup
+	storageMaintenance      StorageMaintenance
 	now                     func() time.Time
 }
 
@@ -652,6 +697,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.Bots != nil {
 		s.bots = deps.Bots
 	}
+	if deps.BotsOwned != nil {
+		s.botsOwned = deps.BotsOwned
+	}
 	if deps.Broadcast != nil {
 		s.broadcast = deps.Broadcast
 	}
@@ -669,6 +717,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	}
 	if deps.Usernames != nil {
 		s.usernames = deps.Usernames
+	}
+	if deps.NameAuctions != nil {
+		s.nameAuctions = deps.NameAuctions
 	}
 	if deps.CollectiblePhones != nil {
 		s.collectiblePhones = deps.CollectiblePhones
@@ -694,6 +745,9 @@ func (s *Service) Configure(deps Dependencies) *Service {
 	if deps.UsernameWallets != nil {
 		s.usernameWallets = deps.UsernameWallets
 	}
+	if deps.StorageMaintenance != nil {
+		s.storageMaintenance = deps.StorageMaintenance
+	}
 	if deps.Now != nil {
 		s.now = deps.Now
 	}
@@ -701,6 +755,66 @@ func (s *Service) Configure(deps Dependencies) *Service {
 		s.now = time.Now
 	}
 	return s
+}
+
+// StorageOrphans reports the on-disk blob objects with no file_blobs reference.
+// Read-only. When the media store or blob backend cannot enumerate objects the
+// report comes back with Supported false rather than as an error.
+func (s *Service) StorageOrphans(ctx context.Context) (domain.StorageOrphanReport, error) {
+	if s == nil || s.storageMaintenance == nil {
+		return domain.StorageOrphanReport{}, fmt.Errorf("storage maintenance dependency is not configured")
+	}
+	return s.storageMaintenance.StorageOrphanReport(ctx, storageOrphanListLimit)
+}
+
+// storageOrphanListLimit bounds the on-disk keys returned to the panel; the
+// counts in the report always describe the full scan.
+const storageOrphanListLimit = 500
+
+// PurgeStorageOrphans reclaims on-disk blob objects with no file_blobs
+// reference. It is destructive (disk bytes only; the database is never written)
+// and is recorded through runCommand so every batch lands in the audit log with
+// an actor, reason and dry-run flag.
+func (s *Service) PurgeStorageOrphans(ctx context.Context, req PurgeStorageOrphansRequest) (CommandResult, error) {
+	if s == nil || s.storageMaintenance == nil {
+		return CommandResult{}, fmt.Errorf("storage maintenance dependency is not configured")
+	}
+	if len(req.ObjectKeys) == 0 {
+		return CommandResult{}, fmt.Errorf("no object keys were supplied")
+	}
+	keys := make([]string, 0, len(req.ObjectKeys))
+	for _, key := range req.ObjectKeys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return CommandResult{}, fmt.Errorf("no object keys were supplied")
+	}
+	req.ObjectKeys = keys
+	return s.runCommand(ctx, req.CommandMeta, ActionPurgeStorageOrphans, 0, domain.Peer{}, req, func() (CommandResult, error) {
+		result, err := s.storageMaintenance.PurgeStorageOrphans(ctx, keys, req.DryRun, req.BatchSize)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		message := fmt.Sprintf("removed %d orphan object(s), freed %d bytes", result.Deleted, result.FreedBytes)
+		if req.DryRun {
+			message = fmt.Sprintf("dry run: would remove %d orphan object(s), freeing %d bytes", result.Deleted, result.FreedBytes)
+		}
+		return CommandResult{
+			Message: message,
+			Details: map[string]any{
+				"requested":    result.Requested,
+				"deleted":      result.Deleted,
+				"skipped":      result.Skipped,
+				"failed":       result.Failed,
+				"freed_bytes":  result.FreedBytes,
+				"deleted_keys": result.DeletedKeys,
+			},
+		}, nil
+	})
 }
 
 func (s *Service) ModerationCases(ctx context.Context, filter domain.ModerationCaseFilter) ([]domain.ModerationCase, error) {
@@ -1647,8 +1761,87 @@ func (s *Service) SetAccountFrozen(ctx context.Context, req SetAccountFrozenRequ
 		if err := s.notifyAccountFreezeChanged(ctx, updated); err != nil {
 			details["notify_error"] = err.Error()
 		}
+		if n, cascadeErr := s.cascadeFreezeToOwnedBots(ctx, req, now); cascadeErr != nil {
+			details["bots_cascaded"] = n
+			details["bots_cascade_error"] = cascadeErr.Error()
+		} else if n > 0 {
+			details["bots_cascaded"] = n
+		}
 		return CommandResult{Message: "account freeze updated", Details: details}, nil
 	})
+}
+
+// cascadeFreezeReasonPrefix marks a freeze applied to a bot because its owner
+// was frozen, so unfreezing the owner lifts only that cascaded subset.
+const cascadeFreezeReasonPrefix = "owner frozen: "
+
+// cascadeFreezeToOwnedBots freezes (or, on unfreeze, releases) every bot owned
+// by req.UserID. It returns how many bot freezes changed, plus the first error
+// encountered so a partial cascade is not mistaken for success.
+func (s *Service) cascadeFreezeToOwnedBots(ctx context.Context, req SetAccountFrozenRequest, now time.Time) (int, error) {
+	if s == nil || s.botsOwned == nil || s.restrictions == nil || req.UserID <= 0 {
+		return 0, nil
+	}
+	bots, err := s.botsOwned.ListBotsByOwner(ctx, req.UserID)
+	if err != nil {
+		return 0, fmt.Errorf("list owned bots: %w", err)
+	}
+	prefix := fmt.Sprintf("%s%d:", cascadeFreezeReasonPrefix, req.UserID)
+	changed := 0
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, bot := range bots {
+		if bot.BotUserID == 0 || bot.BotUserID == req.UserID {
+			continue
+		}
+		existing, found, err := s.restrictions.GetAccountFreeze(ctx, bot.BotUserID)
+		if err != nil {
+			recordErr(fmt.Errorf("read bot %d freeze: %w", bot.BotUserID, err))
+			continue
+		}
+		if req.Frozen {
+			next := domain.AccountFreeze{
+				UserID:    bot.BotUserID,
+				Frozen:    true,
+				Since:     now,
+				Until:     req.Until.UTC(),
+				AppealURL: strings.TrimSpace(req.AppealURL),
+				Reason:    prefix + " " + req.Reason,
+				Actor:     req.Actor,
+				CommandID: req.CommandID,
+			}
+			if found && existing.Frozen && !existing.Since.IsZero() && existing.Since.Before(now) {
+				next.Since = existing.Since
+			}
+			updated, err := s.restrictions.SetAccountFreeze(ctx, next)
+			if err != nil {
+				recordErr(fmt.Errorf("freeze bot %d: %w", bot.BotUserID, err))
+				continue
+			}
+			_ = s.notifyAccountFreezeChanged(ctx, updated)
+			changed++
+			continue
+		}
+		if found && existing.Frozen && strings.HasPrefix(existing.Reason, prefix) {
+			updated, err := s.restrictions.SetAccountFreeze(ctx, domain.AccountFreeze{
+				UserID:    bot.BotUserID,
+				Frozen:    false,
+				Actor:     req.Actor,
+				CommandID: req.CommandID,
+			})
+			if err != nil {
+				recordErr(fmt.Errorf("unfreeze bot %d: %w", bot.BotUserID, err))
+				continue
+			}
+			_ = s.notifyAccountFreezeChanged(ctx, updated)
+			changed++
+		}
+	}
+	return changed, firstErr
 }
 
 // DeleteAccount tombstones an account from the operator panel. The durable half
