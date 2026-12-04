@@ -62,6 +62,8 @@ var allowedPaths = []string{
 	"docs/configuration.zh-CN.md",
 	"docs/admin-panel-api.ru.md",
 	"docs/bot-api.ru.md",
+	"docs/push-notifications.zh-CN.md",
+	"docs/push-notifications.ru.md",
 	"README.zh-CN.md",
 	"README.md",                                   // holds the "中文 README" locale link
 	"deploy/update/manifest.example.json",         // localized "notes" en/ru
@@ -97,6 +99,7 @@ var allowedPaths = []string{
 	"internal/giftclaim/service.go",                              // user-facing Russian claim-page errors
 	"internal/rpc/bot_invoice.go",                                // user-facing Russian pay-button label
 	"internal/app/langpack/service_test.go",                      // zh-hans language-pack test data
+	"internal/web/i18n.go",                                       // public web locale catalog (en/ru/zh)
 	"internal/config/drift_test.go",                              // non-ASCII .env comment test data
 	"internal/translation/",                                      // this guard carries script samples in its own comments
 }

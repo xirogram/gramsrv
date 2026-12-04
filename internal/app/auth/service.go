@@ -20,6 +20,7 @@ import (
 	"telesrv/internal/domain"
 	"telesrv/internal/identity"
 	"telesrv/internal/otpdelivery"
+	"telesrv/internal/startinggrant"
 	"telesrv/internal/store"
 )
 
@@ -100,6 +101,7 @@ type Service struct {
 	loginEmailSender       otpdelivery.Sender
 	phoneCodeSender        otpdelivery.Sender
 	otpDeliveryFailure     func(context.Context, otpdelivery.Request, error)
+	signupIPFailure        func(context.Context, int64, error)
 	phoneCodeLength        int
 	loginEmailEnabled      bool
 	loginEmailRequireSetup bool
@@ -120,6 +122,46 @@ type Service struct {
 	// env default (rather than one per channel).
 	loginCodeMessageIdentity   *identity.Store
 	loginCodeMessageEnvDefault string
+	// autoSubscribe joins every newly registered account into autoSubscribeIDs (best effort; failures
+	// never fail registration). A nil joiner or an empty list disables the hook. See autoSubscribe.
+	autoSubscribeJoiner AutoSubscribeJoiner
+	autoSubscribeIDs    []int64
+	// accountFreeze/frozenLoginBlock enforce the "ban" freeze policy on every
+	// login path (auth.sendCode, sign-in, email, QR, passkey, bot import).
+	accountFreeze    accountFreezeProvider
+	frozenLoginBlock bool
+}
+
+// accountFreezeProvider is the minimal freeze lookup the login gate needs.
+type accountFreezeProvider interface {
+	AccountFreeze(ctx context.Context, userID int64) (domain.AccountFreeze, bool, error)
+}
+
+// WithFrozenLoginGate refuses login for a frozen account under the "ban" policy.
+// A nil provider or ban=false keeps the Telegram-style read-only freeze.
+func WithFrozenLoginGate(freezes accountFreezeProvider, ban bool) Option {
+	return func(s *Service) {
+		s.accountFreeze = freezes
+		s.frozenLoginBlock = ban
+	}
+}
+
+// loginFrozen reports whether userID is frozen under the ban policy.
+func (s *Service) loginFrozen(ctx context.Context, userID int64) (bool, error) {
+	if s == nil || s.accountFreeze == nil || !s.frozenLoginBlock || userID == 0 {
+		return false, nil
+	}
+	freeze, found, err := s.accountFreeze.AccountFreeze(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return found && freeze.Frozen, nil
+}
+
+// AutoSubscribeJoiner is the minimal channel-join capability the registration auto-subscribe hook needs.
+// *channelapp.Service satisfies it; the local interface keeps this package free of an app-layer import.
+type AutoSubscribeJoiner interface {
+	JoinChannel(ctx context.Context, userID, channelID int64, date int) (domain.CreateChannelResult, error)
 }
 
 type loginEmailStore interface {
@@ -176,6 +218,17 @@ func WithLoginCodeMessageTemplate(store *identity.Store, envDefault string) Opti
 	return func(s *Service) {
 		s.loginCodeMessageIdentity = store
 		s.loginCodeMessageEnvDefault = envDefault
+	}
+}
+
+// WithAutoSubscribe configures the channel list every newly registered account is joined to
+// (TELESRV_AUTOSUBSCRIBE_CHANNELS). The join is best effort: failures are ignored and never fail
+// registration, so a deleted or misconfigured channel id only logs nothing and skips. A nil joiner
+// or an empty list disables the hook.
+func WithAutoSubscribe(joiner AutoSubscribeJoiner, channelIDs []int64) Option {
+	return func(s *Service) {
+		s.autoSubscribeJoiner = joiner
+		s.autoSubscribeIDs = channelIDs
 	}
 }
 
@@ -278,6 +331,16 @@ func WithPhoneCodeDelivery(sender otpdelivery.Sender, length int) Option {
 func WithOTPDeliveryFailureObserver(observer func(context.Context, otpdelivery.Request, error)) Option {
 	return func(s *Service) {
 		s.otpDeliveryFailure = observer
+	}
+}
+
+// WithSignupIPFailureObserver observes a best-effort failure to record the
+// signup address used for the one-time starting-grant lock. The signup still
+// succeeds; this only lets an operator notice that the account silently lost
+// the lock. The observer must not log the address.
+func WithSignupIPFailureObserver(observer func(context.Context, int64, error)) Option {
+	return func(s *Service) {
+		s.signupIPFailure = observer
 	}
 }
 
@@ -419,7 +482,11 @@ func (s *Service) CompletePasswordSignIn(ctx context.Context, authKeyID [8]byte,
 	// This is the finishing step that truly completes login for a 2FA account (finishSignIn deliberately
 	// skips the welcome message while password_pending) -- resend the welcome notification.
 	if u, found, err := s.users.ByID(ctx, expectedUserID); err == nil && found {
-		s.recordWelcomeMessage(ctx, u)
+		client := domain.LoginClientInfo{}
+		if info, ok, infoErr := s.AuthKeyClientInfo(ctx, authKeyID); infoErr == nil && ok {
+			client = domain.LoginClientInfo{Device: info.DeviceModel, OS: info.SystemVersion, App: info.AppVersion}
+		}
+		s.recordWelcomeMessage(ctx, u, client)
 	}
 	return nil
 }
@@ -440,6 +507,15 @@ func (s *Service) SendCode(ctx context.Context, phone string) (string, error) {
 	}
 	if found && systemUserLoginForbidden(existing) {
 		return "", ErrSystemUserLoginForbidden
+	}
+	if found {
+		frozen, err := s.loginFrozen(ctx, existing.ID)
+		if err != nil {
+			return "", fmt.Errorf("lookup login freeze: %w", err)
+		}
+		if frozen {
+			return "", domain.ErrUserFrozen
+		}
 	}
 	issuedUserID := int64(0)
 	if found {
@@ -1155,6 +1231,13 @@ func (s *Service) finishSignIn(ctx context.Context, auth domain.Authorization, e
 	if systemUserLoginForbidden(existing) {
 		return domain.User{}, domain.Message{}, false, ErrSystemUserLoginForbidden
 	}
+	frozen, err := s.loginFrozen(ctx, existing.ID)
+	if err != nil {
+		return domain.User{}, domain.Message{}, false, err
+	}
+	if frozen {
+		return domain.User{}, domain.Message{}, false, domain.ErrUserFrozen
+	}
 	// For an account with two-step verification: mark the authorization as password_pending before
 	// writing, so business authorization rejects that auth_key until auth.checkPassword passes. Never
 	// write it as fully authorized first and then return SESSION_PASSWORD_NEEDED; otherwise the client
@@ -1174,7 +1257,7 @@ func (s *Service) finishSignIn(ctx context.Context, auth domain.Authorization, e
 	}
 	// A 2FA account truly completes at CompletePasswordSignIn (when checkPassword passes); sending the
 	// welcome message here too would also notify attempts that never actually passed the password check.
-	s.recordWelcomeMessage(ctx, existing)
+	s.recordWelcomeMessage(ctx, existing, loginClientInfo(auth))
 	return existing, domain.Message{}, false, nil
 }
 
@@ -1269,6 +1352,17 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 			return domain.User{}, domain.Message{}, err
 		}
 	}
+	// Record the signup client IP so the lazy starting grants can be locked to
+	// one account per address, blocking account-recreation farming. Best-effort:
+	// the account is already committed, so a failure here must not fail the
+	// signup the client would otherwise be able to complete only once.
+	if recorder, ok := s.users.(store.SignupIPRecorder); ok {
+		if ip := startinggrant.NormalizeIP(auth.IP); ip != "" {
+			if err := recorder.SetSignupIP(ctx, u.ID, ip); err != nil && s.signupIPFailure != nil {
+				s.signupIPFailure(ctx, u.ID, err)
+			}
+		}
+	}
 	if err := s.bind(ctx, auth, u.ID); err != nil {
 		return domain.User{}, domain.Message{}, err
 	}
@@ -1282,7 +1376,8 @@ func (s *Service) SignUp(ctx context.Context, auth domain.Authorization, phone, 
 			return domain.User{}, domain.Message{}, err
 		}
 	}
-	s.recordWelcomeMessage(ctx, u)
+	s.recordWelcomeMessage(ctx, u, loginClientInfo(auth))
+	s.autoSubscribe(ctx, u.ID)
 	return u, loginMessage, nil
 }
 
@@ -1317,6 +1412,16 @@ func (s *Service) SignInBot(ctx context.Context, auth domain.Authorization, toke
 	}
 	if systemUserLoginForbidden(u) {
 		return domain.User{}, domain.ErrBotTokenInvalid
+	}
+	if frozen, err := s.loginFrozen(ctx, profile.OwnerUserID); err != nil {
+		return domain.User{}, err
+	} else if frozen {
+		return domain.User{}, domain.ErrUserFrozen
+	}
+	if frozen, err := s.loginFrozen(ctx, u.ID); err != nil {
+		return domain.User{}, err
+	} else if frozen {
+		return domain.User{}, domain.ErrUserFrozen
 	}
 	auth.PasswordPending = false
 	if err := s.bind(ctx, auth, u.ID); err != nil {
@@ -1357,11 +1462,16 @@ func (s *Service) BindVerifiedLogin(ctx context.Context, auth domain.Authorizati
 	if systemUserLoginForbidden(u) {
 		return domain.User{}, ErrSystemUserLoginForbidden
 	}
+	if frozen, err := s.loginFrozen(ctx, userID); err != nil {
+		return domain.User{}, err
+	} else if frozen {
+		return domain.User{}, domain.ErrUserFrozen
+	}
 	auth.PasswordPending = false
 	if err := s.bind(ctx, auth, userID); err != nil {
 		return domain.User{}, err
 	}
-	s.recordWelcomeMessage(ctx, u)
+	s.recordWelcomeMessage(ctx, u, loginClientInfo(auth))
 	return u, nil
 }
 
@@ -1372,6 +1482,11 @@ func (s *Service) AcceptLoginToken(ctx context.Context, auth domain.Authorizatio
 	}
 	if domain.IsSystemUserID(userID) {
 		return domain.Authorization{}, ErrSystemUserLoginForbidden
+	}
+	if frozen, err := s.loginFrozen(ctx, userID); err != nil {
+		return domain.Authorization{}, err
+	} else if frozen {
+		return domain.Authorization{}, domain.ErrUserFrozen
 	}
 	auth.PasswordPending = false
 	if err := s.bind(ctx, auth, userID); err != nil {
@@ -1569,7 +1684,7 @@ func (s *Service) recordLoginMessage(ctx context.Context, userID int64, code str
 // ResolveWelcomeMessageTemplate), so admin panel edits take effect without a restart. The login method is
 // determined by the account's confirmed login email (see SignInMethodLabel): email account -> email
 // template, otherwise -> phone template.
-func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User) {
+func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User, client domain.LoginClientInfo) {
 	if s == nil || s.messages == nil || s.dialogs == nil {
 		return
 	}
@@ -1595,7 +1710,14 @@ func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User) {
 		}
 	}
 	template := domain.ResolveWelcomeMessageTemplate(method, panelOverride, envDefault)
-	body := domain.RenderWelcomeMessageTemplate(template)
+	body := domain.RenderWelcomeMessageTemplate(template, domain.WelcomeMessageValues{
+		Name:   welcomeMessageName(u),
+		Device: client.Device,
+		OS:     client.OS,
+		App:    client.App,
+		IP:     client.IP,
+		Time:   time.Now().UTC().Format("2006-01-02 15:04:05 UTC"),
+	})
 	msg, err := domain.OfficialWelcomeMessage(u.ID, body, int(time.Now().Unix()))
 	if err != nil {
 		return
@@ -1609,6 +1731,40 @@ func (s *Service) recordWelcomeMessage(ctx context.Context, u domain.User) {
 		TopMessage:     created.ID,
 		TopMessageDate: created.Date,
 	})
+}
+
+// welcomeMessageName is the display name interpolated into the {{name}}
+// placeholder of a login notice. It is the account's first + last name, or
+// empty when the account has neither.
+func welcomeMessageName(u domain.User) string {
+	return strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
+}
+
+// loginClientInfo projects the wire authorization onto the subset the welcome
+// message can show.
+func loginClientInfo(auth domain.Authorization) domain.LoginClientInfo {
+	return domain.LoginClientInfo{
+		Device: auth.DeviceModel,
+		OS:     auth.SystemVersion,
+		App:    auth.AppVersion,
+		IP:     auth.IP,
+	}
+}
+
+// autoSubscribe joins a freshly registered account into the configured auto-subscribe channels
+// (TELESRV_AUTOSUBSCRIBE_CHANNELS). Strictly best effort, mirroring recordWelcomeMessage: any error
+// is dropped on the floor because an optional channel join must never fail or delay registration.
+// ErrUserAlreadyParticipant (idempotent re-run) and ErrInviteRequestSent (channel requires join
+// approval) are ordinary outcomes. Existing accounts are deliberately not touched here; repairing
+// their membership is scripts/fixsubscribe.sh via cmd/subscribebackfill.
+func (s *Service) autoSubscribe(ctx context.Context, userID int64) {
+	if s == nil || s.autoSubscribeJoiner == nil || len(s.autoSubscribeIDs) == 0 || userID == 0 {
+		return
+	}
+	now := int(time.Now().Unix())
+	for _, channelID := range s.autoSubscribeIDs {
+		_, _ = s.autoSubscribeJoiner.JoinChannel(ctx, userID, channelID, now)
+	}
 }
 
 func (s *Service) validateBindTempAuthKey(ctx context.Context, sessionID int64, binding domain.TempAuthKeyBinding) (mtcrypto.BindAuthKeyInner, int, domain.TempAuthKeyBindingResult, error) {

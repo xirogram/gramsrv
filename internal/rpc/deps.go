@@ -12,6 +12,7 @@ import (
 	"telesrv/internal/geoip"
 	"telesrv/internal/sfu"
 	"telesrv/internal/store"
+	"telesrv/internal/ton"
 	"telesrv/internal/turnsrv"
 	"telesrv/internal/updatecdn"
 )
@@ -495,6 +496,7 @@ type AccountService interface {
 	CheckPassword(ctx context.Context, userID int64, check domain.PasswordCheck) error
 	IssueTmpPassword(ctx context.Context, userID int64, authKeyID [8]byte, check domain.PasswordCheck, period int, now time.Time) (domain.TmpPassword, error)
 	CheckTmpPassword(ctx context.Context, userID int64, authKeyID [8]byte, tmpPassword []byte, now time.Time) error
+	ConsumeTmpPassword(ctx context.Context, userID int64, authKeyID [8]byte, tmpPassword []byte, now time.Time) error
 	RevenueWithdrawalPasswordState(ctx context.Context, userID int64) (domain.RevenueWithdrawalPasswordState, error)
 	RequestPasswordRecovery(ctx context.Context, userID int64) (string, error)
 	CheckRecoveryPassword(ctx context.Context, userID int64, code string) error
@@ -1260,13 +1262,36 @@ type Deps struct {
 	// WidgetQueries coordinates bot widget queries across nodes; when nil the
 	// pending registry stays process-local.
 	WidgetQueries store.WidgetQueryStore
-	Limiter       RateLimiter
-	Metrics       Metrics
-	SecretChats   SecretChatService
-	Stars         StarsService
-	Gifts         GiftsService
+	// PushTokens persists device push tokens from account.registerDevice. When
+	// nil (push disabled) the register/unregister RPCs stay no-ops returning
+	// true, which is the behaviour before push support existed.
+	PushTokens  store.PushTokenStore
+	Limiter     RateLimiter
+	Metrics     Metrics
+	SecretChats SecretChatService
+	Stars       StarsService
+	Gifts       GiftsService
+	// PaymentProviders fronts external Stars/Premium fiat checkouts; nil keeps
+	// the dev-only checkout behaviour.
+	PaymentProviders PaymentProvidersService
 	// Wallet is the Layer 230 in-app TON wallet; when nil, wallet.* returns WALLET_UNAVAILABLE.
 	Wallet WalletService
+	// TonConnect is the TON Connect wallet backend. When nil the wallet.tonConnect*
+	// read-only methods keep their honest empty answers and the stateful ones
+	// refuse, exactly as an unconfigured deployment does.
+	TonConnect TonConnectService
+	// ChainTransactions resolves wallet movements by the identifiers a client
+	// already holds (random_id, message hash). Nil makes getTransactionsByIDs /
+	// getTransactionsByMsgHash answer an empty set.
+	ChainTransactions store.WalletChainTransactionStore
+	// GiftMarket is the Layer 234 collectible-gift marketplace contract. When nil
+	// (no real chain / no marketplace configured) the on-chain gift methods keep
+	// failing closed with STARGIFT_ONCHAIN_UNAVAILABLE.
+	GiftMarket ton.GiftMarketChain
+	// Onramp is the wallet on-ramp (app/onramp): buying crypto into the wallet
+	// through an external fiat/crypto gateway. Nil keeps the
+	// payments.getOnramp*/createOnrampSession methods fail-closed.
+	Onramp OnrampService
 	// MainTabs stores account/channel setMainProfileTab; nil keeps the default tab.
 	MainTabs MainTabStore
 	Passkey  PasskeyService
@@ -1365,6 +1390,18 @@ type GiftsService interface {
 	Purchase(ctx context.Context, req domain.StarGiftPurchaseRequest) (domain.StarGiftPurchaseResult, error)
 }
 
+// PaymentProvidersService abstracts the external payment-provider layer
+// (app/paymentproviders): the Stars catalog in the active provider's currency,
+// opening a hosted checkout for an issued form, and reading an intent back so
+// settlement can require it to be provider-confirmed. When nil or unavailable,
+// fiat forms fall back to the dev checkout (if enabled) or NOT_IMPLEMENTED.
+type PaymentProvidersService interface {
+	Available() bool
+	TopupOptions() []domain.StarsTopupTier
+	CreateCheckout(ctx context.Context, req domain.PaymentCheckoutRequest) (domain.PaymentCheckoutResult, error)
+	PaymentIntentByToken(ctx context.Context, token string) (domain.PaymentIntent, bool, error)
+}
+
 // StarsService abstracts the local Stars ledger (app/stars): balance query,
 // credit/debit, transaction pagination. Debit is atomic and never negative; an
 // insufficient balance returns domain.ErrStarsInsufficient (rpc maps it to
@@ -1375,6 +1412,20 @@ type StarsService interface {
 	Credit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
 	Debit(ctx context.Context, userID, amount int64, reason domain.StarsTransactionReason, peer domain.Peer, title, desc string) (domain.StarsBalance, error)
 	ListTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.StarsTransactionPage, error)
+}
+
+// OnrampService abstracts the wallet on-ramp (app/onramp): the configured
+// fiat/crypto gateway metadata and the server-side TON price that sizes a
+// wallet top-up. The wallet_topup payment intent itself is opened through
+// PaymentProvidersService, so the credited amount is derived from the charge.
+type OnrampService interface {
+	Available() bool
+	Providers() []domain.OnrampProvider
+	Availability() domain.OnrampAvailability
+	BaseCurrencies(provider, cryptoCurrency string) ([]string, error)
+	Limits(provider, cryptoCurrency, baseCurrency, paymentMethod string) (domain.OnrampLimits, bool, error)
+	Quote(req domain.OnrampQuoteRequest) (domain.OnrampQuote, bool, error)
+	WalletTopupPrice(provider string) (rate int64, currency string, ok bool)
 }
 
 // WalletService abstracts the Layer 230 in-app TON wallet (app/wallet): ownership
@@ -1391,6 +1442,9 @@ type WalletService interface {
 	GetProofChallenge(ctx context.Context, userID int64, authKeyID [8]byte) (domain.WalletChallenge, error)
 	// Links returns the given accounts' verified TON address bindings (read-only, does not create).
 	Links(ctx context.Context, userIDs []int64) ([]domain.WalletLink, error)
+	// UserByAddress maps a verified TON address back to its account, so the server
+	// can address an on-chain counterparty (a collectible gift's seller).
+	UserByAddress(ctx context.Context, address string) (int64, bool, error)
 	// State returns the account's current wallet binding and local ledger balance;
 	// ok=false when no wallet is bound, and the caller should return walletStateEmpty
 	// rather than fabricating an address.

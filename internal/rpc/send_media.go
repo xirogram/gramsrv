@@ -291,6 +291,9 @@ func (r *Router) onMessagesSendMedia(ctx context.Context, req *tg.MessagesSendMe
 	if utf8.RuneCountInString(req.Message) > maxSendMessageTextLength {
 		return nil, mediaCaptionTooLongErr()
 	}
+	if err := r.checkChatTextPolicy(ctx, req.Message); err != nil {
+		return nil, err
+	}
 	if len(req.Entities) > maxMessageEntityCount {
 		return nil, limitInvalidErr()
 	}
@@ -530,6 +533,9 @@ func (r *Router) onMessagesSendMultiMedia(ctx context.Context, req *tg.MessagesS
 		if utf8.RuneCountInString(item.Message) > maxSendMessageTextLength {
 			return nil, mediaCaptionTooLongErr()
 		}
+		if err := r.checkChatTextPolicy(ctx, item.Message); err != nil {
+			return nil, err
+		}
 		if len(item.Entities) > maxMessageEntityCount {
 			return nil, limitInvalidErr()
 		}
@@ -709,6 +715,9 @@ func (r *Router) resolveInputMedia(ctx context.Context, userID int64, input tg.I
 		if !ok {
 			return nil, fileReferenceInvalidErr()
 		}
+		if err := r.checkUploadPartsLimit(ctx, userID, ref); err != nil {
+			return nil, err
+		}
 		photo, err := r.deps.Files.CreatePhotoFromUpload(ctx, ref)
 		if err != nil {
 			return nil, mediaUploadErr(err)
@@ -724,6 +733,9 @@ func (r *Router) resolveInputMedia(ctx context.Context, userID int64, input tg.I
 		ref, ok := uploadedFileRef(userID, in.File)
 		if !ok {
 			return nil, fileReferenceInvalidErr()
+		}
+		if err := r.checkUploadPartsLimit(ctx, userID, ref); err != nil {
+			return nil, err
 		}
 		spec := domain.DocumentSpec{
 			MimeType:     in.MimeType,
@@ -1225,6 +1237,8 @@ func mediaUploadErr(err error) error {
 	case errors.Is(err, domain.ErrPhotoInvalid):
 		return photoInvalidErr()
 	case errors.Is(err, domain.ErrDocumentInvalid):
+		return mediaInvalidErr()
+	case errors.Is(err, domain.ErrContentBlocked):
 		return mediaInvalidErr()
 	case errors.Is(err, domain.ErrStorageFull):
 		return storageFullErr()

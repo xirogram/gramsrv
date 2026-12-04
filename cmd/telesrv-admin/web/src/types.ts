@@ -620,6 +620,31 @@ export type CollectibleUsernameDetail = {
   transfers: CollectibleUsernameTransferRow[] | null;
 };
 
+export type NameAuctionRow = {
+  id: number;
+  kind: string;
+  name: string;
+  min_bid_nanoton: number;
+  highest_bid_nanoton: number;
+  highest_bidder: string;
+  owner_address: string;
+  settled: boolean;
+  ends_at?: number;
+  settled_at?: number;
+};
+
+export type NameAuctionListResponse = { auctions: NameAuctionRow[] | null };
+
+export type NameAuctionBidRow = {
+  id: number;
+  auction_id: number;
+  bidder_address: string;
+  amount_nanoton: number;
+  date: number;
+};
+
+export type NameAuctionBidListResponse = { bids: NameAuctionBidRow[] | null };
+
 // One minted collectible star gift (an NFT-style, numbered gift instance) as the
 // NFT Items -> NFT Gifts tab lists it. int64 columns arrive as JSON strings.
 export type UniqueStarGiftRow = {
@@ -1104,6 +1129,48 @@ export type StorageStatsResponse = {
   Backends: StorageBackendRow[] | null;
 };
 
+// One content-addressed object in the read-only storage inventory. SizeBytes and
+// ReferenceCount cross the BFF as decimal strings, like every other int64.
+// PreviewLocationKey is a logical location that references the object and that
+// the live-media preview accepts, or "" when there is none.
+export type StorageObjectRow = {
+  Backend: string;
+  ObjectKey: string;
+  SizeBytes: string;
+  ReferenceCount: string;
+  SHA256: string;
+  MimeType: string;
+  CreatedAt: string;
+  PreviewLocationKey: string;
+};
+
+export type StorageObjectsResponse = {
+  limit: number;
+  offset: number;
+  rows: StorageObjectRow[] | null;
+  has_more: boolean;
+  next_offset: number;
+};
+
+// The orphan report is produced by the server, which owns the blob bytes.
+// Supported=false means the backend cannot enumerate objects, so the panel hides
+// the feature rather than showing an empty (and misleading) report.
+export type StorageOrphan = {
+  ObjectKey: string;
+  SizeBytes: number;
+};
+
+export type StorageOrphanReport = {
+  Backend: string;
+  Supported: boolean;
+  OnDiskCount: number;
+  ReferencedCount: number;
+  OrphanCount: number;
+  OrphanBytes: number;
+  Orphans: StorageOrphan[] | null;
+  Truncated: boolean;
+};
+
 export type DashboardCounts = {
   Users: number;
   OnlineUsers: number;
@@ -1373,4 +1440,38 @@ export type LivePeerNames = {
   users: Record<string, string>;
   channels: Record<string, string>;
 };
+
+// Payment providers: the configured external gateways and the checkout intents
+// they front. Amounts are integer minor units of the named currency; int64 ids
+// (form_id, buyer_user_id) stay decimal strings so large values keep precision.
+export type PaymentProviderInfo = {
+  id: string;
+  display_name: string;
+  kind: string;
+  currency: string;
+};
+
+export type PaymentIntentRow = {
+  token: string;
+  form_id: string;
+  buyer_user_id: string;
+  product: string;
+  provider: string;
+  provider_payment_id: string;
+  status: string;
+  display_currency: string;
+  display_amount: number;
+  charge_currency: string;
+  charge_amount: string;
+  created_at: number;
+  expires_at: number;
+  paid_at: number;
+  settled_at: number;
+  settle_attempts: number;
+  needs_attention: boolean;
+};
+
+export type PaymentProvidersResponse = { providers: PaymentProviderInfo[] };
+export type PaymentIntentsResponse = { intents: PaymentIntentRow[] };
+export type PaymentReconcileResponse = { settled: number };
 

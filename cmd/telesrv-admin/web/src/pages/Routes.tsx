@@ -29,7 +29,9 @@ import { MessageDetailPage } from "./MessageDetailPage";
 import { MessagesPage } from "./MessagesPage";
 import { ModerationCaseDetailPage } from "./ModerationCaseDetailPage";
 import { ModerationCasesPage } from "./ModerationCasesPage";
+import { NameAuctionsPage } from "./NameAuctionsPage";
 import { NftGiftsPage } from "./NftGiftsPage";
+import { PaymentsPage } from "./PaymentsPage";
 import { PremiumPlansPage } from "./PremiumPlansPage";
 import { PricesPage } from "./PricesPage";
 import { ServerSettingsPage } from "./ServerSettingsPage";
@@ -94,6 +96,9 @@ function RouteView({ route, navigate }: { route: RouteState; navigate: Navigate 
   if (route.path === "/prices") {
     return <PricesPage navigate={navigate} />;
   }
+  if (route.path === "/payments") {
+    return <PaymentsPage />;
+  }
   if (route.path === "/server-settings") {
     return <ServerSettingsPage search={route.search} />;
   }
@@ -118,6 +123,9 @@ function RouteView({ route, navigate }: { route: RouteState; navigate: Navigate 
   }
   if (route.path === "/nft-gifts") {
     return <NftGiftsPage navigate={navigate} />;
+  }
+  if (route.path === "/name-auctions") {
+    return <NameAuctionsPage />;
   }
   if (route.path === "/account-ratings") {
     return <AccountRatingsPage navigate={navigate} />;

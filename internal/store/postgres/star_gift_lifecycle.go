@@ -14,20 +14,23 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"telesrv/internal/domain"
+	"telesrv/internal/startinggrant"
 	"telesrv/internal/store"
 	"telesrv/internal/store/postgres/sqlcgen"
+	"telesrv/internal/ton"
 )
 
 type StarGiftLifecycleStore struct {
-	db               sqlcgen.DBTX
-	messages         *MessageStore
-	tonStartingGrant int64
-	market           domain.StarGiftMarketPolicy
-	craftDraw        func(int) (int, error)
-	crossCraft       StarGiftCrossCraftGenerator
-	crossCraftUsers  map[int64]bool
-	crossCraftChance int
-	crossCraftBlobs  StarGiftCrossCraftBlobReader
+	db                sqlcgen.DBTX
+	messages          *MessageStore
+	tonStartingGrant  int64
+	startingGrantLock *startinggrant.Lock
+	market            domain.StarGiftMarketPolicy
+	craftDraw         func(int) (int, error)
+	crossCraft        StarGiftCrossCraftGenerator
+	crossCraftUsers   map[int64]bool
+	crossCraftChance  int
+	crossCraftBlobs   StarGiftCrossCraftBlobReader
 }
 
 type StarGiftLifecycleOption func(*StarGiftLifecycleStore)
@@ -74,6 +77,13 @@ func WithStarGiftCraftDraw(draw func(int) (int, error)) StarGiftLifecycleOption 
 			s.craftDraw = draw
 		}
 	}
+}
+
+// WithStarGiftStartingGrantLock supplies the per-address lock (pepper + rolling
+// budget) for the internal-TON one-time starting grant. A nil or disabled lock
+// imposes no restriction (used by narrow tests).
+func WithStarGiftStartingGrantLock(lock *startinggrant.Lock) StarGiftLifecycleOption {
+	return func(s *StarGiftLifecycleStore) { s.startingGrantLock = lock }
 }
 
 func NewStarGiftLifecycleStore(db sqlcgen.DBTX, messages *MessageStore, tonStartingGrant int64, opts ...StarGiftLifecycleOption) *StarGiftLifecycleStore {
@@ -775,7 +785,7 @@ func lockSavedStarGiftByUniqueID(ctx context.Context, tx pgx.Tx, uniqueID int64)
 }
 
 func (s *StarGiftLifecycleStore) refundPendingStarGiftOffers(ctx context.Context, tx pgx.Tx, uniqueID int64, date int, reason string) error {
-	rows, err := tx.Query(ctx, `SELECT id,buyer_user_id,currency,amount,owner_peer_type,owner_peer_id
+	rows, err := tx.Query(ctx, `SELECT id,buyer_user_id,currency,amount,owner_peer_type,owner_peer_id,onchain
 	 FROM star_gift_offers WHERE unique_gift_id=$1 AND status='pending' FOR UPDATE`, uniqueID)
 	if err != nil {
 		return err
@@ -783,11 +793,12 @@ func (s *StarGiftLifecycleStore) refundPendingStarGiftOffers(ctx context.Context
 	type pending struct {
 		id, buyer, amount, ownerID int64
 		currency, ownerType        string
+		onchain                    bool
 	}
 	items := make([]pending, 0)
 	for rows.Next() {
 		var item pending
-		if err := rows.Scan(&item.id, &item.buyer, &item.currency, &item.amount, &item.ownerType, &item.ownerID); err != nil {
+		if err := rows.Scan(&item.id, &item.buyer, &item.currency, &item.amount, &item.ownerType, &item.ownerID, &item.onchain); err != nil {
 			rows.Close()
 			return err
 		}
@@ -795,9 +806,13 @@ func (s *StarGiftLifecycleStore) refundPendingStarGiftOffers(ctx context.Context
 	}
 	rows.Close()
 	for _, item := range items {
-		if err := s.creditLifecycleAmount(ctx, tx, item.buyer, domain.StarGiftAmount{Currency: domain.StarGiftCurrency(item.currency), Amount: item.amount},
-			domain.StarsReasonGiftOffer, domain.Peer{Type: domain.PeerType(item.ownerType), ID: item.ownerID}, date, "Gift offer refund"); err != nil {
-			return err
+		// An on-chain offer never debited an internal balance, so it must not be
+		// refunded; only close the row.
+		if !item.onchain {
+			if err := s.creditLifecycleAmount(ctx, tx, item.buyer, domain.StarGiftAmount{Currency: domain.StarGiftCurrency(item.currency), Amount: item.amount},
+				domain.StarsReasonGiftOffer, domain.Peer{Type: domain.PeerType(item.ownerType), ID: item.ownerID}, date, "Gift offer refund"); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE star_gift_offers SET status='cancelled',resolved_at=$2 WHERE id=$1`, item.id, date); err != nil {
 			return err
@@ -900,6 +915,139 @@ func (s *StarGiftLifecycleStore) SendStarGiftOffer(ctx context.Context, req doma
 		return s.loadOfferByBuyerRandom(ctx, req.BuyerUserID, req.RandomID, sent)
 	}
 	return result, nil
+}
+
+// SendStarGiftOnchainOffer announces a Layer 234 on-chain marketplace offer as a
+// messageActionStarGiftOnchainOffer service message so the client learns its
+// message id. There is no Stars escrow: the offer value moves on-chain.
+func (s *StarGiftLifecycleStore) SendStarGiftOnchainOffer(ctx context.Context, req domain.StarGiftOfferRequest) (domain.StarGiftOfferResult, error) {
+	if s == nil || s.messages == nil || req.BuyerUserID <= 0 || req.Owner.Type != domain.PeerTypeUser ||
+		req.Owner.ID <= 0 || req.Owner.ID == req.BuyerUserID || strings.TrimSpace(req.Slug) == "" ||
+		req.Price.Currency != domain.StarGiftCurrencyTON || req.Price.Amount <= 0 ||
+		req.Duration <= 0 || req.RandomID == 0 || req.OfferID <= 0 ||
+		strings.TrimSpace(req.OfferAddress) == "" || req.Date <= 0 {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	if err := s.expireStarGiftOffers(ctx, req.Date); err != nil {
+		return domain.StarGiftOfferResult{}, err
+	}
+	unique, found, err := NewStarGiftStore(s.db).UniqueBySlug(ctx, req.Slug)
+	if err != nil || !found || unique.Burned || unique.GiftAddress == "" || unique.OwnerAddress == "" {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	expiresAt := req.Date + req.Duration
+	messageReq := domain.SendPrivateTextRequest{
+		SenderUserID: req.BuyerUserID, RecipientUserID: req.Owner.ID, RandomID: req.RandomID, Date: req.Date,
+		OriginAuthKeyID: req.OriginAuthKeyID, OriginSessionID: req.OriginSessionID, OriginUserID: req.BuyerUserID,
+		Media: &domain.MessageMedia{Kind: domain.MessageMediaKindService, ServiceAction: &domain.MessageServiceAction{
+			Kind: domain.MessageServiceActionStarGiftOnchainOffer,
+			StarGiftOnchainOffer: &domain.MessageStarGiftOnchainOfferAction{
+				Gift: unique, OfferID: req.OfferID, Amount: req.Price.Amount, ExpiresAt: expiresAt,
+				OfferAddress: req.OfferAddress, Buyer: true,
+			},
+		}},
+	}
+	var result domain.StarGiftOfferResult
+	hooks := privateSendTxHooks{
+		before: func(ctx context.Context, tx pgx.Tx, send *domain.SendPrivateTextRequest) error {
+			if _, err := tx.Exec(ctx, `SELECT id FROM unique_star_gifts WHERE id=$1 FOR UPDATE`, unique.ID); err != nil {
+				return err
+			}
+			gift, found, err := NewStarGiftStore(tx).UniqueByID(ctx, unique.ID)
+			if err != nil || !found || gift.Burned || gift.GiftAddress == "" || gift.OwnerAddress == "" {
+				return domain.ErrStarGiftOfferInvalid
+			}
+			var activeOwner bool
+			if err := tx.QueryRow(ctx, `SELECT deleted_at IS NULL FROM users WHERE id=$1 FOR SHARE`, req.Owner.ID).Scan(&activeOwner); err != nil {
+				return err
+			}
+			if !activeOwner {
+				return domain.ErrStarGiftOfferInvalid
+			}
+			var offerID int64
+			if err := tx.QueryRow(ctx, `INSERT INTO star_gift_offers(buyer_user_id,owner_peer_type,owner_peer_id,
+			 unique_gift_id,currency,amount,random_id,created_at,expires_at,balance_after,onchain)
+			 VALUES($1,'user',$2,$3,$4,$5,$6,$7,$8,0,true) RETURNING id`, req.BuyerUserID, req.Owner.ID,
+				gift.ID, string(req.Price.Currency), req.Price.Amount, req.RandomID, req.Date, expiresAt).Scan(&offerID); err != nil {
+				return err
+			}
+			result.Offer = domain.StarGiftOffer{ID: offerID, BuyerUserID: req.BuyerUserID, Owner: req.Owner,
+				UniqueGiftID: gift.ID, Price: req.Price, RandomID: req.RandomID, Status: "pending",
+				CreatedAt: req.Date, ExpiresAt: expiresAt, Gift: gift, Onchain: true,
+				OfferID: req.OfferID, OfferAddress: req.OfferAddress}
+			send.Media.ServiceAction.StarGiftOnchainOffer.Gift = gift
+			return nil
+		},
+		after: func(ctx context.Context, tx pgx.Tx, sent domain.SendPrivateTextResult) error {
+			ownerMsgID := sent.RecipientMessage.ID
+			buyerMsgID := sent.SenderMessage.ID
+			if _, err := tx.Exec(ctx, `UPDATE star_gift_offers SET offer_msg_id=$2,buyer_msg_id=$3 WHERE id=$1`, result.Offer.ID, ownerMsgID, buyerMsgID); err != nil {
+				return err
+			}
+			result.Offer.OfferMsgID, result.Offer.BuyerMsgID = ownerMsgID, buyerMsgID
+			return nil
+		},
+	}
+	sent, err := s.messages.sendPrivateTextWithHooks(ctx, messageReq, hooks)
+	if err != nil {
+		return domain.StarGiftOfferResult{}, err
+	}
+	result.Send, result.Duplicate = sent, sent.Duplicate
+	return result, nil
+}
+
+// ResolveStarGiftOnchainOffer looks up an on-chain offer by the message id the
+// buyer and seller hold. Offer id == random id (the RPC sets it) and the offer
+// address is the deployment's configured marketplace. Only an on-chain row is
+// touched, and either participant may resolve it: the seller accepts/declines,
+// the buyer cancels.
+//
+// Accept and cancel return a transaction the client still has to sign, so they
+// are read-only here: the row stays pending and the operation is retryable.
+// Only a decline (no signing step) advances the row, so a plain Stars offer can
+// never be flipped to accepted by this path.
+func (s *StarGiftLifecycleStore) ResolveStarGiftOnchainOffer(ctx context.Context, req domain.StarGiftResolveOfferRequest) (domain.StarGiftOfferResult, error) {
+	actor := req.ActorUserID
+	if actor == 0 {
+		actor = req.OwnerUserID
+	}
+	if s == nil || s.db == nil || actor <= 0 || req.OfferMsgID <= 0 || req.Date <= 0 {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	if err := s.expireStarGiftOffers(ctx, req.Date); err != nil {
+		return domain.StarGiftOfferResult{}, err
+	}
+	// Either participant may resolve: the seller (owner_peer_id) for
+	// accept/decline, the buyer (buyer_user_id) for cancel.
+	offer, err := scanStarGiftOffer(s.db.QueryRow(ctx, `SELECT id,buyer_user_id,owner_peer_type,owner_peer_id,unique_gift_id,
+	 currency,amount,random_id,offer_msg_id,buyer_msg_id,status,created_at,expires_at,resolved_at,balance_after
+	 FROM star_gift_offers WHERE offer_msg_id=$2 AND onchain
+	 AND (owner_peer_type='user' AND owner_peer_id=$1 OR buyer_user_id=$1)`, actor, req.OfferMsgID))
+	if err != nil || offer.Status != "pending" {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferExpired
+	}
+	// A decline is the seller's decision; the buyer (who only matched via
+	// buyer_user_id) must not be able to put the offer into a terminal state the
+	// chain does not know about.
+	if req.Decline && !(offer.Owner.Type == domain.PeerTypeUser && offer.Owner.ID == actor) {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	gift, found, err := NewStarGiftStore(s.db).UniqueByID(ctx, offer.UniqueGiftID)
+	if err != nil || !found {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	offer.Gift = gift
+	offer.Onchain = true
+	offer.OfferID = offer.RandomID
+	// A decline is a terminal server-side state and needs no signed transaction,
+	// so it advances the row. Accept/cancel stay read-only and retryable.
+	if req.Decline {
+		if _, err := s.db.Exec(ctx, `UPDATE star_gift_offers SET status='declined',resolved_at=$2 WHERE id=$1 AND status='pending'`, offer.ID, req.Date); err != nil {
+			return domain.StarGiftOfferResult{}, err
+		}
+		offer.Status, offer.ResolvedAt = "declined", req.Date
+	}
+	return domain.StarGiftOfferResult{Offer: offer}, nil
 }
 
 func validStarGiftOfferDuration(duration int) bool {
@@ -1110,7 +1258,7 @@ func (s *StarGiftLifecycleStore) expireStarGiftOffersBatch(ctx context.Context, 
 	}
 	processed := 0
 	err := withTx(ctx, s.db, "expire star gift offers", func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id,buyer_user_id,owner_peer_type,owner_peer_id,unique_gift_id,currency,amount
+		rows, err := tx.Query(ctx, `SELECT id,buyer_user_id,owner_peer_type,owner_peer_id,unique_gift_id,currency,amount,onchain
 FROM star_gift_offers WHERE status='pending' AND expires_at<=$1 ORDER BY expires_at,id LIMIT $2 FOR UPDATE SKIP LOCKED`, now, limit)
 		if err != nil {
 			return err
@@ -1118,11 +1266,12 @@ FROM star_gift_offers WHERE status='pending' AND expires_at<=$1 ORDER BY expires
 		type expired struct {
 			id, buyer, ownerID, uniqueID, amount int64
 			ownerType, currency                  string
+			onchain                              bool
 		}
 		items := make([]expired, 0)
 		for rows.Next() {
 			var item expired
-			if err := rows.Scan(&item.id, &item.buyer, &item.ownerType, &item.ownerID, &item.uniqueID, &item.currency, &item.amount); err != nil {
+			if err := rows.Scan(&item.id, &item.buyer, &item.ownerType, &item.ownerID, &item.uniqueID, &item.currency, &item.amount, &item.onchain); err != nil {
 				rows.Close()
 				return err
 			}
@@ -1134,11 +1283,15 @@ FROM star_gift_offers WHERE status='pending' AND expires_at<=$1 ORDER BY expires
 		}
 		rows.Close()
 		for _, item := range items {
-			owner := domain.Peer{Type: domain.PeerType(item.ownerType), ID: item.ownerID}
-			if err := s.creditLifecycleAmount(ctx, tx, item.buyer,
-				domain.StarGiftAmount{Currency: domain.StarGiftCurrency(item.currency), Amount: item.amount},
-				domain.StarsReasonGiftOffer, owner, now, "Expired gift offer refund"); err != nil {
-				return err
+			// An on-chain offer moves its value on the chain; expiry only closes
+			// the row and must never credit an internal balance.
+			if !item.onchain {
+				owner := domain.Peer{Type: domain.PeerType(item.ownerType), ID: item.ownerID}
+				if err := s.creditLifecycleAmount(ctx, tx, item.buyer,
+					domain.StarGiftAmount{Currency: domain.StarGiftCurrency(item.currency), Amount: item.amount},
+					domain.StarsReasonGiftOffer, owner, now, "Expired gift offer refund"); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.Exec(ctx, `UPDATE star_gift_offers SET status='expired',resolved_at=$2 WHERE id=$1`, item.id, now); err != nil {
 				return err
@@ -1199,7 +1352,7 @@ FROM star_gift_offers WHERE status IN ('expired','cancelled') AND NOT resolution
 }
 
 func (s *StarGiftLifecycleStore) refundPendingStarGiftOffersExcept(ctx context.Context, tx pgx.Tx, uniqueID, exceptID int64, date int) error {
-	rows, err := tx.Query(ctx, `SELECT id,buyer_user_id,currency,amount,owner_peer_type,owner_peer_id
+	rows, err := tx.Query(ctx, `SELECT id,buyer_user_id,currency,amount,owner_peer_type,owner_peer_id,onchain
 	 FROM star_gift_offers WHERE unique_gift_id=$1 AND status='pending' AND id<>$2 FOR UPDATE`, uniqueID, exceptID)
 	if err != nil {
 		return err
@@ -1207,11 +1360,12 @@ func (s *StarGiftLifecycleStore) refundPendingStarGiftOffersExcept(ctx context.C
 	type item struct {
 		id, buyer, amount, ownerID int64
 		currency, ownerType        string
+		onchain                    bool
 	}
 	items := make([]item, 0)
 	for rows.Next() {
 		var v item
-		if err := rows.Scan(&v.id, &v.buyer, &v.currency, &v.amount, &v.ownerType, &v.ownerID); err != nil {
+		if err := rows.Scan(&v.id, &v.buyer, &v.currency, &v.amount, &v.ownerType, &v.ownerID, &v.onchain); err != nil {
 			rows.Close()
 			return err
 		}
@@ -1219,9 +1373,11 @@ func (s *StarGiftLifecycleStore) refundPendingStarGiftOffersExcept(ctx context.C
 	}
 	rows.Close()
 	for _, v := range items {
-		if err := s.creditLifecycleAmount(ctx, tx, v.buyer, domain.StarGiftAmount{Currency: domain.StarGiftCurrency(v.currency), Amount: v.amount},
-			domain.StarsReasonGiftOffer, domain.Peer{Type: domain.PeerType(v.ownerType), ID: v.ownerID}, date, "Gift offer refund"); err != nil {
-			return err
+		if !v.onchain {
+			if err := s.creditLifecycleAmount(ctx, tx, v.buyer, domain.StarGiftAmount{Currency: domain.StarGiftCurrency(v.currency), Amount: v.amount},
+				domain.StarsReasonGiftOffer, domain.Peer{Type: domain.PeerType(v.ownerType), ID: v.ownerID}, date, "Gift offer refund"); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE star_gift_offers SET status='cancelled',resolved_at=$2 WHERE id=$1`, v.id, date); err != nil {
 			return err
@@ -1709,7 +1865,39 @@ func (s *StarGiftLifecycleStore) resolveStarGiftWithdrawalByUniqueID(ctx context
 	return out, nil
 }
 
+// CompleteStarGiftWithdrawal completes a legacy local export: the gift leaves
+// the server ledger and is stamped with synthetic telesrv addresses.
 func (s *StarGiftLifecycleStore) CompleteStarGiftWithdrawal(ctx context.Context, providerRequestID string, date int) (domain.StarGiftWithdrawal, error) {
+	return s.completeStarGiftWithdrawal(ctx, providerRequestID, "", "", date)
+}
+
+// CompleteStarGiftWithdrawalOnChain completes a real TON export. The owner and
+// gift addresses were independently verified on mainnet by the caller
+// (CustomFragment) before this is reached, so they are written verbatim; no
+// synthetic address is manufactured.
+func (s *StarGiftLifecycleStore) CompleteStarGiftWithdrawalOnChain(ctx context.Context, providerRequestID, ownerAddress, giftAddress string, date int) (domain.StarGiftWithdrawal, error) {
+	ownerAddress = strings.TrimSpace(ownerAddress)
+	giftAddress = strings.TrimSpace(giftAddress)
+	if ownerAddress == "" || giftAddress == "" || len(ownerAddress) > 256 || len(giftAddress) > 256 {
+		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
+	}
+	// Store the friendly address form, matching wallet links, so a later
+	// comparison between the two never fails on a 0:hex vs base64 spelling.
+	ownerCanonical, err := ton.ParseAddress(ownerAddress)
+	if err != nil {
+		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
+	}
+	giftCanonical, err := ton.ParseAddress(giftAddress)
+	if err != nil {
+		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
+	}
+	return s.completeStarGiftWithdrawal(ctx, providerRequestID, ownerCanonical.String(), giftCanonical.String(), date)
+}
+
+// completeStarGiftWithdrawal is the shared body of the local and on-chain
+// completions. Empty addresses mean the legacy local export, whose synthetic
+// addresses are derived from the provider request id and the gift slug.
+func (s *StarGiftLifecycleStore) completeStarGiftWithdrawal(ctx context.Context, providerRequestID, ownerAddress, giftAddress string, date int) (domain.StarGiftWithdrawal, error) {
 	providerRequestID = strings.TrimSpace(providerRequestID)
 	if providerRequestID == "" || len(providerRequestID) > 256 || date <= 0 {
 		return domain.StarGiftWithdrawal{}, domain.ErrStarGiftWithdrawalUnavailable
@@ -1751,11 +1939,17 @@ WHERE provider_request_id=$1 FOR UPDATE`, providerRequestID).Scan(&uniqueID, &ow
 		if err := removeSavedGiftFromCollections(ctx, tx, saved.Owner, saved.ID); err != nil {
 			return err
 		}
-		ownerAddress := "telesrv-owner:" + providerRequestID
-		requestHash := sha256.Sum256([]byte(providerRequestID))
-		giftAddress := fmt.Sprintf("telesrv-gift:%s:%x", unique.Slug, requestHash[:8])
+		resolvedOwner := ownerAddress
+		if resolvedOwner == "" {
+			resolvedOwner = "telesrv-owner:" + providerRequestID
+		}
+		resolvedGift := giftAddress
+		if resolvedGift == "" {
+			requestHash := sha256.Sum256([]byte(providerRequestID))
+			resolvedGift = fmt.Sprintf("telesrv-gift:%s:%x", unique.Slug, requestHash[:8])
+		}
 		if _, err := tx.Exec(ctx, `UPDATE unique_star_gifts SET owner_peer_type=NULL,owner_peer_id=NULL,
-owner_address=$2,gift_address=$3,craft_chance_permille=0,updated_at=now() WHERE id=$1`, uniqueID, ownerAddress, giftAddress); err != nil {
+owner_address=$2,gift_address=$3,craft_chance_permille=0,updated_at=now() WHERE id=$1`, uniqueID, resolvedOwner, resolvedGift); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE peer_star_gifts SET lifecycle_status='exported',unsaved=true,pinned_order=0,can_craft_at=0 WHERE id=$1`, saved.ID); err != nil {
@@ -1765,8 +1959,8 @@ owner_address=$2,gift_address=$3,craft_chance_permille=0,updated_at=now() WHERE 
 			return err
 		}
 		unique.Owner = domain.Peer{}
-		unique.OwnerAddress = ownerAddress
-		unique.GiftAddress = giftAddress
+		unique.OwnerAddress = resolvedOwner
+		unique.GiftAddress = resolvedGift
 		unique.CraftChancePermille = 0
 		if _, err := s.retireUserStarGiftMessagesTx(ctx, tx, saved, unique, date); err != nil {
 			return err
@@ -1800,6 +1994,16 @@ func (s *StarGiftLifecycleStore) TonBalance(ctx context.Context, userID int64) (
 }
 
 func (s *StarGiftLifecycleStore) ensureTonGrantTx(ctx context.Context, tx pgx.Tx, userID int64, date int) (int64, error) {
+	// Claim before touching ton_balances, mirroring the Stars path. Only a
+	// positive grant consumes the claim, so a disabled grant claims nothing.
+	allowed := true
+	if s.tonStartingGrant > 0 {
+		var err error
+		allowed, err = startingGrantAllowedTx(ctx, tx, startinggrant.KindTON, userID, s.startingGrantLock)
+		if err != nil {
+			return 0, err
+		}
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO ton_balances(user_id,balance_nanoton,granted) VALUES($1,0,false)
 ON CONFLICT(user_id) DO NOTHING`, userID); err != nil {
 		return 0, err
@@ -1813,15 +2017,69 @@ ON CONFLICT(user_id) DO NOTHING`, userID); err != nil {
 	if granted {
 		return balance, nil
 	}
+	// One-time per signup IP: a second account from the same address is marked
+	// granted without credit.
+	credited := int64(0)
+	if allowed {
+		credited = s.tonStartingGrant
+	}
 	if err := tx.QueryRow(ctx, `UPDATE ton_balances SET balance_nanoton=balance_nanoton+$2,granted=true,updated_at=now()
-WHERE user_id=$1 RETURNING balance_nanoton`, userID, s.tonStartingGrant).Scan(&balance); err != nil {
+WHERE user_id=$1 RETURNING balance_nanoton`, userID, credited).Scan(&balance); err != nil {
 		return 0, err
 	}
-	if s.tonStartingGrant > 0 {
+	if allowed && s.tonStartingGrant > 0 {
 		if _, err := tx.Exec(ctx, `INSERT INTO ton_transactions(user_id,amount_nanoton,reason,date)
 VALUES($1,$2,$3,$4)`, userID, s.tonStartingGrant, string(domain.StarsReasonGrant), date); err != nil {
 			return 0, err
 		}
+	}
+	return balance, nil
+}
+
+// CreditWalletTon credits a user's internal TON wallet balance from a settled
+// external top-up (e.g. an on-ramp gateway). commandKey makes it idempotent: the
+// same key is credited at most once, so a reconciler retry after a lost settled
+// mark cannot double-credit. The caller passes a stable key (the payment intent
+// token).
+func (s *StarGiftLifecycleStore) CreditWalletTon(ctx context.Context, userID, amountNanoton int64, commandKey string, date int) (int64, error) {
+	if s == nil || s.db == nil || userID <= 0 || amountNanoton <= 0 || strings.TrimSpace(commandKey) == "" || date <= 0 {
+		return 0, domain.ErrStarsInvalidAmount
+	}
+	var balance int64
+	err := withTx(ctx, s.db, "credit wallet ton", func(tx pgx.Tx) error {
+		// The buyer must still be an active account, like every other ledger
+		// write; a deleted account is not credited.
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT deleted_at IS NULL FROM users WHERE id=$1 FOR SHARE`, userID).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
+			return domain.ErrStarsInvalidAmount
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO ton_balances(user_id,balance_nanoton,granted) VALUES($1,0,false)
+ON CONFLICT(user_id) DO NOTHING`, userID); err != nil {
+			return err
+		}
+		// Dedupe on (user, reason, command_key): a retry with the same key is a
+		// no-op that reports the current balance.
+		tag, err := tx.Exec(ctx, `INSERT INTO ton_transactions(user_id,amount_nanoton,reason,command_key,date)
+VALUES($1,$2,$3,$4,$5)
+ON CONFLICT (user_id, reason, command_key) WHERE command_key <> '' DO NOTHING`,
+			userID, amountNanoton, string(domain.StarsReasonTopup), commandKey, date)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return tx.QueryRow(ctx, `SELECT balance_nanoton FROM ton_balances WHERE user_id=$1`, userID).Scan(&balance)
+		}
+		if err := tx.QueryRow(ctx, `UPDATE ton_balances SET balance_nanoton=balance_nanoton+$2,updated_at=now()
+WHERE user_id=$1 RETURNING balance_nanoton`, userID, amountNanoton).Scan(&balance); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	return balance, nil
 }

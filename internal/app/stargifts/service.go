@@ -738,6 +738,23 @@ func (s *Service) ResolveOffer(ctx context.Context, req domain.StarGiftResolveOf
 	return s.lifecycle.ResolveStarGiftOffer(ctx, req)
 }
 
+// SendOnchainOffer announces an on-chain marketplace offer as a service message
+// so the client learns its message id (payments.sendStarGiftOnchainOffer).
+func (s *Service) SendOnchainOffer(ctx context.Context, req domain.StarGiftOfferRequest) (domain.StarGiftOfferResult, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	return s.lifecycle.SendStarGiftOnchainOffer(ctx, req)
+}
+
+// ResolveOnchainOffer resolves an on-chain offer by its service-message id.
+func (s *Service) ResolveOnchainOffer(ctx context.Context, req domain.StarGiftResolveOfferRequest) (domain.StarGiftOfferResult, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.StarGiftOfferResult{}, domain.ErrStarGiftOfferInvalid
+	}
+	return s.lifecycle.ResolveStarGiftOnchainOffer(ctx, req)
+}
+
 func (s *Service) ListCraft(ctx context.Context, userID, giftID int64, offset string, limit int) (domain.SavedStarGiftPage, error) {
 	if s == nil || s.lifecycle == nil {
 		return domain.SavedStarGiftPage{}, domain.ErrStarGiftCraftUnavailable
@@ -952,6 +969,16 @@ func (s *Service) CompleteRevenueWithdrawal(ctx context.Context, token string, d
 	return s.lifecycle.CompleteChannelRevenueWithdrawal(ctx, digest[:], date)
 }
 
+// WithdrawChannelRevenueToWallet is the wallet-direct payout used by
+// payments.withdrawStarsRevenueToWallet: it debits the channel's revenue and
+// credits the creator immediately, with no claim URL.
+func (s *Service) WithdrawChannelRevenueToWallet(ctx context.Context, req domain.ChannelRevenueWalletWithdrawalRequest) (domain.ChannelRevenueWithdrawal, error) {
+	if s == nil || s.lifecycle == nil {
+		return domain.ChannelRevenueWithdrawal{}, domain.ErrChannelRevenueWithdrawalUnavailable
+	}
+	return s.lifecycle.WithdrawChannelRevenueToWallet(ctx, req)
+}
+
 func (s *Service) ChannelRevenueWithdrawalAvailable() bool {
 	if s == nil || s.lifecycle == nil {
 		return false
@@ -965,6 +992,16 @@ func (s *Service) TonBalance(ctx context.Context, userID int64) (int64, error) {
 		return 0, nil
 	}
 	return s.lifecycle.TonBalance(ctx, userID)
+}
+
+// CreditWalletTon credits a user's internal TON wallet from a settled external
+// top-up (on-ramp gateway). It returns the new balance and is idempotent on
+// commandKey.
+func (s *Service) CreditWalletTon(ctx context.Context, userID, amountNanoton int64, commandKey string, date int) (int64, error) {
+	if s == nil || s.lifecycle == nil {
+		return 0, domain.ErrStarsInvalidAmount
+	}
+	return s.lifecycle.CreditWalletTon(ctx, userID, amountNanoton, commandKey, date)
 }
 
 func (s *Service) TonTransactions(ctx context.Context, userID int64, query domain.StarsTransactionQuery) (domain.TonTransactionPage, error) {

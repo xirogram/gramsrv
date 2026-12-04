@@ -3,6 +3,7 @@ package config
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/netip"
@@ -18,12 +19,33 @@ import (
 	"telesrv/internal/branding"
 	"telesrv/internal/domain"
 	"telesrv/internal/links"
+	"telesrv/internal/ton"
 )
 
 const (
 	defaultConfigFile  = ".env"
 	defaultCountryCode = "CN"
 )
+
+// OnrampProviderConfig declares one wallet on-ramp gateway. It is parsed from
+// the TELESRV_ONRAMP_PROVIDERS JSON array. It carries only gateway metadata plus
+// the server-side TON price; createOnrampSession opens a wallet_topup payment
+// intent through the paymentproviders stack, so no invoice gateway is attached
+// here.
+type OnrampProviderConfig struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Currency  string   `json:"currency"`
+	Crypto    []string `json:"crypto"`
+	Base      []string `json:"base"`
+	MinAmount string   `json:"min_amount"`
+	MaxAmount string   `json:"max_amount"`
+	Methods   []string `json:"methods"`
+	// NanotonPerUnit is the nanoton credited per whole base-currency unit for a
+	// wallet top-up. It is the server-side price that sizes the credit; zero
+	// leaves wallet top-ups failing closed.
+	NanotonPerUnit int64 `json:"nanoton_per_unit"`
+}
 
 // Config is telesrv's runtime configuration.
 type Config struct {
@@ -134,10 +156,18 @@ type Config struct {
 	PublicWebBaseURL string
 	// PublicAppName is the product name shown on the public landing page; it does not participate in protocol routing.
 	PublicAppName string
+	// PublicWebLanguage is the fallback language for the public pages when the
+	// visitor's Accept-Language names no supported language. Supported: en, ru,
+	// zh. Empty means "en".
+	PublicWebLanguage string
 	// PublicLinkWebAddr is the listen address of the public-link landing page; empty disables it.
 	// Production should listen only on loopback, with nginx reverse-proxying /<username>, /addstickers/, /addemoji/,
 	// /addlist/ and the hash-only /appeal/ route to this address.
 	PublicLinkWebAddr string
+	// CustomDir points at an operator-managed directory whose templates/
+	// subdirectory overrides the embedded public web pages file-by-file. Loaded
+	// from TELESRV_CUSTOM; the --custom-path server flag overrides it.
+	CustomDir string
 	// CustomFragment enables mainnet withdrawal of unique Gramsrv gifts. The
 	// mint authority key is file-backed; the server never exposes it to the Web
 	// App. Username minting is intentionally out of scope.
@@ -170,6 +200,21 @@ type Config struct {
 	// environments so production never mints Stars or Premium without a real
 	// XTR payment.
 	AllowDevPayments bool
+	// External payment providers for Stars/Premium fiat checkouts. Each is
+	// enabled by its own credentials; PaymentProviderOrder selects which
+	// configured provider serves the displayed Stars catalog first.
+	PaymentProviderOrder     []string
+	PaymentUSDToRUB          float64
+	StarsTopupTiers          []domain.StarsTopupTier
+	PaymentIntentTTL         time.Duration
+	PaymentReconcileInterval time.Duration
+	PaymentReconcileAttempts int
+	PaymentIntentRetention   time.Duration
+	// PaymentProviderConfigs are the external gateways enabled through
+	// TELESRV_PAYMENT_PROVIDERS, each carrying its TELESRV_PAYMENT_<NAME>_*
+	// settings. Using one shape for every gateway keeps the config in step with
+	// the provider registry instead of growing a field per gateway.
+	PaymentProviderConfigs []PaymentProviderConfig
 	// TelegramLoginEnabled mounts the self-hosted Telegram Login/OIDC provider
 	// on PublicLinkWebAddr. Secrets are file-backed so they are not exposed in
 	// process listings or accidentally copied into tracked .env templates.
@@ -197,9 +242,26 @@ type Config struct {
 	// WalletKeyFile is the AES-256-GCM master key file for the wallet private key. When missing, a 0600
 	// file is generated on first startup; like the MTProto RSA identity key it is a "must back up" file under data/.
 	WalletKeyFile string
-	// WalletToncenterAPIKey is optional. Empty means no TON provider is contacted, and
-	// toncenter.performApiRequest returns WALLET_PROVIDER_UNAVAILABLE directly.
+	// WalletToncenterAPIKey is optional. Empty means the HTTP provider is not
+	// configured; when a TON chain is enabled the wallet serves the account reads
+	// from the chain, and only then does toncenter.performApiRequest fall back to
+	// WALLET_PROVIDER_UNAVAILABLE.
 	WalletToncenterAPIKey string
+	// OnrampProviders are the configured wallet on-ramp gateways. Empty keeps
+	// payments.getOnramp*/createOnrampSession fail-closed.
+	OnrampProviders []OnrampProviderConfig
+	// TONEnabled switches the wallet from telesrv's fictional nanoton ledger to
+	// the real TON blockchain. When false (the default) balances and transfers
+	// stay local and offline, exactly as before.
+	TONEnabled bool
+	// TON is the real-chain configuration (network, lite servers, gas policy).
+	// It is validated even while disabled so a typo surfaces at startup, but it
+	// is only connected to when TONEnabled is set.
+	TON ton.Config
+	// TONOffline selects the in-memory chain simulator instead of a live network.
+	// It is for development and tests: the wallet runs the full path with no
+	// internet connection. Requires TONEnabled.
+	TONOffline bool
 	// The admin UI's standalone-process config items are kept in the unified config, and cmd/telesrv-admin reads them under the same env names.
 	AdminUIAddr     string
 	AdminUIPassword string
@@ -366,6 +428,23 @@ type Config struct {
 	StorageMinFreeBytes         int64
 	StorageMaxTotalBytes        int64
 	StorageUsageRefreshInterval time.Duration
+	// Abuse-hardening policies (see docs/abuse-hardening.md).
+	//
+	// FrozenAccountPolicy is "ban" (default: a frozen account is refused on every
+	// login path and every RPC) or "readonly" (Telegram-style read-only freeze).
+	FrozenAccountPolicy string
+	// StorageOpaqueUploadPolicy is block|log|off for uploads whose bytes have no
+	// recognized structure and look statistically random (client-side ciphertext).
+	StorageOpaqueUploadPolicy string
+	// StorageEncryptedContainerPolicy is block|log|off for recognized encrypted
+	// containers (password-protected archives, openssl/age/PGP/KeePass).
+	StorageEncryptedContainerPolicy string
+	// ChatTextPolicy is block|log|off for plain message text carrying the
+	// encryption-tool markers or bare public keys.
+	ChatTextPolicy string
+	// ContentPolicyAutoReport files automatic moderation reports for blocked
+	// content-policy hits.
+	ContentPolicyAutoReport bool
 	// StickerSeedDir is the reaction / sticker asset seed directory (imported into documents/sticker_sets + blob).
 	StickerSeedDir string
 	// GifSeedDir is an optional bounded .gif/.mp4 drop directory for @gif.
@@ -548,6 +627,52 @@ type Config struct {
 	OutboxPoisonCleanupInterval time.Duration
 	// OutboundPushTimeout is the maximum time a best-effort updates push waits for the outbound queue to accept it.
 	OutboundPushTimeout time.Duration
+	// PushEnabled turns on device push notifications. When false (the default)
+	// account.registerDevice/unregisterDevice stay no-ops and no device token is
+	// stored, so a deployment that never opts in behaves exactly as before push
+	// support existed. The FCM/APNs sender settings are read only when this is true.
+	PushEnabled bool
+	// PushAlways pushes every new message even when the recipient has a live
+	// session. Off by default: an online client would then receive both the
+	// in-app update and a push.
+	PushAlways bool
+	// PushHideText drops the message body (keeping the sender/chat title) from the
+	// plaintext relays (Bark, ntfy). FCM and web push seal the payload with the
+	// device secret, so they always carry the text.
+	PushHideText bool
+	// PushFCMServiceAccountFile is the Firebase service-account JSON path. When
+	// empty, device tokens are still stored when PushEnabled, but no push is sent.
+	PushFCMServiceAccountFile string
+	// PushFCMProjectID overrides the service account's project_id.
+	PushFCMProjectID string
+	// PushFCMTokenURL overrides the OAuth2 token endpoint (tests/proxies).
+	PushFCMTokenURL string
+	// PushFCMScope overrides the OAuth2 scope.
+	PushFCMScope string
+	// PushDebounce coalesces a burst of outbox events into one push per user.
+	PushDebounce time.Duration
+	// PushSendTimeout bounds one provider HTTP request.
+	PushSendTimeout time.Duration
+	// PushWebPushVAPIDPrivateKey/PublicKey configure web push (token_type 10).
+	// The public key must equal the web client's VITE_PUSH_SERVER_KEY; both are
+	// base64url. Empty disables web push.
+	PushWebPushVAPIDPrivateKey string
+	PushWebPushVAPIDPublicKey  string
+	// PushWebPushSubject is the VAPID "sub" claim (e.g. mailto:admin@example.com).
+	PushWebPushSubject string
+	// PushWebPushTTL is the web push TTL in seconds.
+	PushWebPushTTL int
+	// PushBarkServer is a self-hosted Bark server base URL (e.g.
+	// https://bark.example.com). Empty disables Bark (token_type 14).
+	PushBarkServer string
+	// PushBarkSound/PushBarkGroup are defaults overridable by the token.
+	PushBarkSound string
+	PushBarkGroup string
+	// PushNtfyServer is a self-hosted ntfy base URL (e.g. https://ntfy.example.com).
+	// Empty disables ntfy (token_type 15).
+	PushNtfyServer string
+	// PushNtfyToken is an optional bearer token for a protected ntfy server.
+	PushNtfyToken string
 	// SendRateLimit is the number of messages allowed per account-level send window; <=0 disables send rate limiting.
 	SendRateLimit int
 	// SendRateWindow is the send rate-limit window.
@@ -625,6 +750,10 @@ type Config struct {
 	// PremiumGrantMonths is the number of Premium months granted by default to a newly registered account; 0 disables the grant.
 	// The one-time grant to existing accounts is backfilled by migration 0094 and is unaffected by this setting.
 	PremiumGrantMonths int
+	// AutoSubscribeChannels lists the channel IDs every newly registered account joins automatically
+	// (TELESRV_AUTOSUBSCRIBE_CHANNELS, comma-separated). Empty disables the hook. Existing accounts are
+	// never retroactively joined by the server; scripts/fixsubscribe.sh (cmd/subscribebackfill) does that.
+	AutoSubscribeChannels []int64
 	// PremiumBotUsername is the public username advertised in app config and
 	// Premium deep links. The reserved bot id remains stable.
 	PremiumBotUsername string
@@ -644,6 +773,17 @@ type Config struct {
 	// StarsStartingGrant is the starting balance of the local Stars ledger (granted lazily on first read, the
 	// granted boolean is idempotent, covering new and old accounts with no backfill migration); 0 disables the automatic grant.
 	StarsStartingGrant int64
+	// StartingGrantPepperFile is the raw 32-byte HMAC pepper that locks the
+	// one-time starting grants to one account per signup address. Generated on
+	// first boot when missing (like the RSA key); losing it only resets the lock.
+	StartingGrantPepperFile string
+	// StartingGrantMaxPerAddress is the most one-time starting grants one
+	// address (IPv4 host or IPv6 /64) may receive per StartingGrantWindow;
+	// 0 disables the address lock.
+	StartingGrantMaxPerAddress int
+	// StartingGrantWindow is the rolling period StartingGrantMaxPerAddress
+	// applies to.
+	StartingGrantWindow time.Duration
 	// PremiumSweepInterval is the polling interval of the Premium-expiry sweeper. Premium delivery correctness is
 	// derived live from the read path; the sweeper only cleans up expired rows and pushes updateUser notifications.
 	PremiumSweepInterval time.Duration
@@ -855,6 +995,16 @@ type Config struct {
 	SFUAdvertiseIP string
 }
 
+// PaymentProviderConfig is one external payment gateway resolved from
+// TELESRV_PAYMENT_<NAME>_<FIELD> environment variables. Name is the lowercase
+// provider id (for example "yookassa"); Settings maps the lowercased field
+// suffix to its value. Every gateway uses this one shape so the configuration
+// stays in step with the provider registry.
+type PaymentProviderConfig struct {
+	Name     string
+	Settings map[string]string
+}
+
 // AdminScopedToken is one adminapi bearer token restricted to a permission set.
 // Name is the audit identity written next to actions performed with the token;
 // Permissions is the closed list of rights it carries ("*" means all).
@@ -974,6 +1124,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_GRAMSRV_BOT_CHAT_IDS: %w", err)
 	}
+	autoSubscribeChannelIDs, err := parsePositiveInt64List(envListOr("TELESRV_AUTOSUBSCRIBE_CHANNELS", nil))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_AUTOSUBSCRIBE_CHANNELS: %w", err)
+	}
 	premiumBotUsername := strings.TrimPrefix(strings.TrimSpace(envOr("TELESRV_PREMIUM_BOT_USERNAME", "premiumbot")), "@")
 	if !domain.ValidBotUsername(premiumBotUsername) {
 		return Config{}, fmt.Errorf("TELESRV_PREMIUM_BOT_USERNAME must be a valid username")
@@ -985,6 +1139,19 @@ func Load() (Config, error) {
 	premiumPlans, err := parsePremiumPlans(envOr("TELESRV_PREMIUM_PLANS", "3:90:750,6:180:1300,12:365:2400"))
 	if err != nil {
 		return Config{}, fmt.Errorf("TELESRV_PREMIUM_PLANS: %w", err)
+	}
+	starsTopupTiers, err := parseStarsTopupTiers(envOr("TELESRV_STARS_TOPUP_TIERS", "1000:99,2500:199,5000:399"))
+	if err != nil {
+		return Config{}, fmt.Errorf("TELESRV_STARS_TOPUP_TIERS: %w", err)
+	}
+	paymentProviderConfigs := loadPaymentProviderConfigs(fileEnv)
+	tonConfig, tonEnabled, err := parseTONConfig(fileEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	onrampProviders, err := parseOnrampProviders(fileEnv)
+	if err != nil {
+		return Config{}, err
 	}
 
 	cfg := Config{
@@ -1041,7 +1208,9 @@ func Load() (Config, error) {
 		PublicAppLinkBase:                     publicAppLinkBase,
 		PublicWebBaseURL:                      publicWebBaseURL,
 		PublicAppName:                         publicAppName,
+		PublicWebLanguage:                     envOr("TELESRV_PUBLIC_WEB_LANGUAGE", "en"),
 		PublicLinkWebAddr:                     envAllowEmptyOr("TELESRV_PUBLIC_LINK_WEB_ADDR", ""),
+		CustomDir:                             envAllowEmptyOr("TELESRV_CUSTOM", ""),
 		CustomFragmentEnabled:                 envBoolOr("TELESRV_CUSTOM_FRAGMENT_ENABLE", false),
 		CustomFragmentPublicBaseURL:           customFragmentPublicBaseURL,
 		CustomFragmentSigningKeyFile:          envAllowEmptyOr("TELESRV_CUSTOM_FRAGMENT_SIGNING_KEY_FILE", ""),
@@ -1077,6 +1246,10 @@ func Load() (Config, error) {
 		WalletStateDir:                        strings.TrimSpace(envAllowEmptyOr("TELESRV_WALLET_STATE_DIR", "")),
 		WalletKeyFile:                         envOr("TELESRV_WALLET_KEY_FILE", "data/wallet/keys.key"),
 		WalletToncenterAPIKey:                 strings.TrimSpace(envAllowEmptyOr("TELESRV_WALLET_TONCENTER_API_KEY", "")),
+		OnrampProviders:                       onrampProviders,
+		TONEnabled:                            tonEnabled,
+		TON:                                   tonConfig,
+		TONOffline:                            tonEnabled && envBoolOr("TELESRV_TON_OFFLINE", false),
 		AdminUIPermissions:                    envListOr("TELESRV_ADMIN_UI_PERMISSIONS", []string{adminPermissionAll}),
 		AdminScopedTokens:                     adminScopedTokens,
 		GeoIPEndpoints:                        envListOr("TELESRV_GEOIP_ENDPOINTS", nil),
@@ -1095,6 +1268,14 @@ func Load() (Config, error) {
 		AdminSessionKey:                       envOr("TELESRV_ADMIN_SESSION_KEY", ""),
 		MTProtoOutboundCriticalGlobalMaxBytes: envInt64Or("TELESRV_MTPROTO_OUTBOUND_CRITICAL_GLOBAL_MAX_BYTES", 64<<20),
 		AllowDevPayments:                      envBoolOr("TELESRV_ALLOW_DEV_PAYMENTS", false),
+		PaymentProviderOrder:                  envListOr("TELESRV_PAYMENT_PROVIDER_ORDER", []string{"cryptobot", "heleket", "platega", "stripe"}),
+		PaymentUSDToRUB:                       fileEnv.envFloatOr("TELESRV_PAYMENT_USD_RUB_RATE", 0),
+		StarsTopupTiers:                       starsTopupTiers,
+		PaymentIntentTTL:                      envDurationOr("TELESRV_PAYMENT_INTENT_TTL", 15*time.Minute),
+		PaymentReconcileInterval:              envDurationOr("TELESRV_PAYMENT_RECONCILE_INTERVAL", time.Minute),
+		PaymentReconcileAttempts:              envIntOr("TELESRV_PAYMENT_RECONCILE_ATTEMPTS", 5),
+		PaymentIntentRetention:                envDurationOr("TELESRV_PAYMENT_INTENT_RETENTION", 90*24*time.Hour),
+		PaymentProviderConfigs:                paymentProviderConfigs,
 
 		// Use 127.0.0.1 rather than localhost: on Windows localhost resolves to IPv6 ::1 first, while Docker
 		// Desktop's port forwarding listens only on IPv4, so an IPv6 connection waits ~1s for the timeout before
@@ -1142,6 +1323,11 @@ func Load() (Config, error) {
 		BlobBackendKind:                   strings.ToLower(strings.TrimSpace(envOr("TELESRV_BLOB_BACKEND", "localfs"))),
 		BlobDir:                           envOr("TELESRV_BLOB_DIR", "data/blobs"),
 		BlobStagingDir:                    envOr("TELESRV_BLOB_STAGING_DIR", "data/blob-staging"),
+		FrozenAccountPolicy:               strings.ToLower(strings.TrimSpace(envOr("TELESRV_FROZEN_ACCOUNT_POLICY", "ban"))),
+		StorageOpaqueUploadPolicy:         strings.ToLower(strings.TrimSpace(envOr("TELESRV_STORAGE_OPAQUE_UPLOAD_POLICY", "log"))),
+		StorageEncryptedContainerPolicy:   strings.ToLower(strings.TrimSpace(envOr("TELESRV_STORAGE_ENCRYPTED_CONTAINER_POLICY", "log"))),
+		ChatTextPolicy:                    strings.ToLower(strings.TrimSpace(envOr("TELESRV_CHAT_TEXT_POLICY", "block"))),
+		ContentPolicyAutoReport:           envBoolOr("TELESRV_CONTENT_POLICY_AUTO_REPORT", true),
 		S3Endpoint:                        strings.TrimSpace(envOr("TELESRV_S3_ENDPOINT", "")),
 		S3Region:                          strings.TrimSpace(envOr("TELESRV_S3_REGION", "us-east-1")),
 		S3Bucket:                          strings.TrimSpace(envOr("TELESRV_S3_BUCKET", "")),
@@ -1248,20 +1434,38 @@ func Load() (Config, error) {
 		OutboxPoisonCleanupInterval: envDurationOr(
 			"TELESRV_OUTBOX_POISON_CLEANUP_INTERVAL", 15*time.Second,
 		),
-		OutboundPushTimeout:    envDurationOr("TELESRV_OUTBOUND_PUSH_TIMEOUT", 200*time.Millisecond),
-		SendRateLimit:          envIntOr("TELESRV_SEND_RATE_LIMIT", 30),
-		SendRateWindow:         envDurationOr("TELESRV_SEND_RATE_WINDOW", time.Minute),
-		CatchupRateLimit:       envIntOr("TELESRV_CATCHUP_RATE_LIMIT", 0),
-		CatchupRateWindow:      envDurationOr("TELESRV_CATCHUP_RATE_WINDOW", time.Minute),
-		SRPRateLimit:           envIntOr("TELESRV_SRP_RATE_LIMIT", 10),
-		SRPRateWindow:          envDurationOr("TELESRV_SRP_RATE_WINDOW", time.Minute),
-		WithdrawalRateLimit:    envIntOr("TELESRV_WITHDRAWAL_RATE_LIMIT", 5),
-		WithdrawalRateWindow:   envDurationOr("TELESRV_WITHDRAWAL_RATE_WINDOW", time.Minute),
-		PaymentRateLimit:       envIntOr("TELESRV_PAYMENT_RATE_LIMIT", 30),
-		PaymentRateWindow:      envDurationOr("TELESRV_PAYMENT_RATE_WINDOW", time.Minute),
-		ClaimAPIRateLimit:      envIntOr("TELESRV_CLAIM_API_RATE_LIMIT", 60),
-		ClaimAPIRateWindow:     envDurationOr("TELESRV_CLAIM_API_RATE_WINDOW", time.Minute),
-		ClaimWithdrawRateLimit: envIntOr("TELESRV_CLAIM_WITHDRAW_RATE_LIMIT", 10),
+		OutboundPushTimeout:        envDurationOr("TELESRV_OUTBOUND_PUSH_TIMEOUT", 200*time.Millisecond),
+		PushEnabled:                envBoolOr("TELESRV_PUSH_ENABLED", false),
+		PushAlways:                 envBoolOr("TELESRV_PUSH_ALWAYS", false),
+		PushHideText:               envBoolOr("TELESRV_PUSH_HIDE_TEXT", false),
+		PushFCMServiceAccountFile:  envOr("TELESRV_PUSH_FCM_SERVICE_ACCOUNT_FILE", ""),
+		PushFCMProjectID:           envOr("TELESRV_PUSH_FCM_PROJECT_ID", ""),
+		PushFCMTokenURL:            envOr("TELESRV_PUSH_FCM_TOKEN_URL", ""),
+		PushFCMScope:               envOr("TELESRV_PUSH_FCM_SCOPE", ""),
+		PushDebounce:               envDurationOr("TELESRV_PUSH_DEBOUNCE", 30*time.Second),
+		PushSendTimeout:            envDurationOr("TELESRV_PUSH_SEND_TIMEOUT", 5*time.Second),
+		PushWebPushVAPIDPrivateKey: envOr("TELESRV_PUSH_WEBPUSH_VAPID_PRIVATE_KEY", ""),
+		PushWebPushVAPIDPublicKey:  envOr("TELESRV_PUSH_WEBPUSH_VAPID_PUBLIC_KEY", ""),
+		PushWebPushSubject:         envOr("TELESRV_PUSH_WEBPUSH_SUBJECT", ""),
+		PushWebPushTTL:             envIntOr("TELESRV_PUSH_WEBPUSH_TTL", 86400),
+		PushBarkServer:             envOr("TELESRV_PUSH_BARK_SERVER", ""),
+		PushBarkSound:              envOr("TELESRV_PUSH_BARK_SOUND", ""),
+		PushBarkGroup:              envOr("TELESRV_PUSH_BARK_GROUP", ""),
+		PushNtfyServer:             envOr("TELESRV_PUSH_NTFY_SERVER", ""),
+		PushNtfyToken:              envOr("TELESRV_PUSH_NTFY_TOKEN", ""),
+		SendRateLimit:              envIntOr("TELESRV_SEND_RATE_LIMIT", 30),
+		SendRateWindow:             envDurationOr("TELESRV_SEND_RATE_WINDOW", time.Minute),
+		CatchupRateLimit:           envIntOr("TELESRV_CATCHUP_RATE_LIMIT", 0),
+		CatchupRateWindow:          envDurationOr("TELESRV_CATCHUP_RATE_WINDOW", time.Minute),
+		SRPRateLimit:               envIntOr("TELESRV_SRP_RATE_LIMIT", 10),
+		SRPRateWindow:              envDurationOr("TELESRV_SRP_RATE_WINDOW", time.Minute),
+		WithdrawalRateLimit:        envIntOr("TELESRV_WITHDRAWAL_RATE_LIMIT", 5),
+		WithdrawalRateWindow:       envDurationOr("TELESRV_WITHDRAWAL_RATE_WINDOW", time.Minute),
+		PaymentRateLimit:           envIntOr("TELESRV_PAYMENT_RATE_LIMIT", 30),
+		PaymentRateWindow:          envDurationOr("TELESRV_PAYMENT_RATE_WINDOW", time.Minute),
+		ClaimAPIRateLimit:          envIntOr("TELESRV_CLAIM_API_RATE_LIMIT", 60),
+		ClaimAPIRateWindow:         envDurationOr("TELESRV_CLAIM_API_RATE_WINDOW", time.Minute),
+		ClaimWithdrawRateLimit:     envIntOr("TELESRV_CLAIM_WITHDRAW_RATE_LIMIT", 10),
 		ClaimWithdrawRateWindow: envDurationOr(
 			"TELESRV_CLAIM_WITHDRAW_RATE_WINDOW", time.Minute,
 		),
@@ -1287,12 +1491,16 @@ func Load() (Config, error) {
 		CallExpiryInterval:     envDurationOr("TELESRV_CALL_EXPIRY_INTERVAL", time.Second),
 
 		PremiumGrantMonths:               envIntOr("TELESRV_PREMIUM_GRANT_MONTHS", 3),
+		AutoSubscribeChannels:            autoSubscribeChannelIDs,
 		PremiumBotUsername:               premiumBotUsername,
 		PremiumBotUserID:                 premiumBotUserID,
 		PremiumPlans:                     premiumPlans,
 		PasskeyRPID:                      envOr("TELESRV_PASSKEY_RP_ID", "telesrv.net"),
 		PasskeyAllowedOrigins:            envListOr("TELESRV_PASSKEY_ALLOWED_ORIGINS", nil),
 		StarsStartingGrant:               int64(envIntOr("TELESRV_STARS_STARTING_GRANT", 1000)),
+		StartingGrantPepperFile:          envOr("TELESRV_STARS_STARTING_GRANT_PEPPER_FILE", "data/starting-grant/pepper"),
+		StartingGrantMaxPerAddress:       envIntOr("TELESRV_STARS_STARTING_GRANT_MAX_PER_ADDRESS", 3),
+		StartingGrantWindow:              envDurationOr("TELESRV_STARS_STARTING_GRANT_WINDOW", 90*24*time.Hour),
 		PremiumSweepInterval:             envDurationOr("TELESRV_PREMIUM_SWEEP_INTERVAL", time.Minute),
 		PremiumSweepBatch:                envIntOr("TELESRV_PREMIUM_SWEEP_BATCH", 500),
 		StarGiftSweepInterval:            envDurationOr("TELESRV_STARGIFT_SWEEP_INTERVAL", 15*time.Second),
@@ -1409,6 +1617,9 @@ func Load() (Config, error) {
 	if err := validateWalletConfig(cfg); err != nil {
 		return Config{}, err
 	}
+	if err := validateTONConfig(cfg); err != nil {
+		return Config{}, err
+	}
 	if err := validateAccountRatingConfig(cfg); err != nil {
 		return Config{}, err
 	}
@@ -1435,6 +1646,26 @@ func Load() (Config, error) {
 	}
 	if err := validateBlobStorageConfig(cfg); err != nil {
 		return Config{}, err
+	}
+	switch cfg.FrozenAccountPolicy {
+	case "ban", "readonly":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_FROZEN_ACCOUNT_POLICY must be ban or readonly")
+	}
+	switch cfg.StorageOpaqueUploadPolicy {
+	case "block", "log", "off":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_STORAGE_OPAQUE_UPLOAD_POLICY must be block, log, or off")
+	}
+	switch cfg.StorageEncryptedContainerPolicy {
+	case "block", "log", "off":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_STORAGE_ENCRYPTED_CONTAINER_POLICY must be block, log, or off")
+	}
+	switch cfg.ChatTextPolicy {
+	case "block", "log", "off":
+	default:
+		return Config{}, fmt.Errorf("TELESRV_CHAT_TEXT_POLICY must be block, log, or off")
 	}
 	if cfg.DC <= 0 || int64(cfg.DC) > int64(1<<31-1) {
 		return Config{}, fmt.Errorf("TELESRV_DC must be a positive TL int32")
@@ -1694,6 +1925,100 @@ func parsePremiumPlans(raw string) ([]domain.PremiumPlan, error) {
 	return plans, nil
 }
 
+// parseStarsTopupTiers parses the Stars catalog in USD minor units, e.g.
+// "1000:99,2500:199". The active provider re-prices it into its own currency.
+func parseStarsTopupTiers(raw string) ([]domain.StarsTopupTier, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("at least one tier is required")
+	}
+	tiers := make([]domain.StarsTopupTier, 0, len(parts))
+	seen := make(map[int64]struct{}, len(parts))
+	for _, item := range parts {
+		fields := strings.Split(strings.TrimSpace(item), ":")
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("tier %q must use stars:usd_cents", item)
+		}
+		stars, errStars := strconv.ParseInt(strings.TrimSpace(fields[0]), 10, 64)
+		amount, errAmount := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64)
+		if errStars != nil || errAmount != nil || stars <= 0 || amount <= 0 {
+			return nil, fmt.Errorf("tier %q contains a non-positive integer", item)
+		}
+		if _, exists := seen[stars]; exists {
+			return nil, fmt.Errorf("duplicate %d-star tier", stars)
+		}
+		seen[stars] = struct{}{}
+		tiers = append(tiers, domain.StarsTopupTier{Stars: stars, Currency: "USD", Amount: amount})
+	}
+	return tiers, nil
+}
+
+// knownPaymentProviders is the default TELESRV_PAYMENT_PROVIDERS list: every
+// gateway the server can build. A gateway named here but missing its required
+// credentials is skipped by its factory, so the default is safe.
+var knownPaymentProviders = []string{
+	"cryptobot", "heleket", "platega", "stripe",
+	"yookassa", "tribute", "mulenpay", "pal24", "wata",
+	"cloudpayments", "freekassa", "kassa_ai", "riopay", "severpay",
+	"rollypay", "overpay", "aurapay", "etoplatezhi", "antilopay",
+	"jupiter", "cispay", "tabpay", "anore", "payhot",
+	"paritypay", "donut", "lava", "cashera",
+}
+
+// loadPaymentProviderConfigs resolves each enabled provider's settings from the
+// TELESRV_PAYMENT_<NAME>_* environment namespace. Process environment wins over
+// the config file, matching envOr.
+func loadPaymentProviderConfigs(fileEnv envSource) []PaymentProviderConfig {
+	names := fileEnv.envListOr("TELESRV_PAYMENT_PROVIDERS", knownPaymentProviders)
+	out := make([]PaymentProviderConfig, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, raw := range names {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, PaymentProviderConfig{
+			Name:     name,
+			Settings: collectPaymentSettings(name, fileEnv),
+		})
+	}
+	return out
+}
+
+func collectPaymentSettings(name string, fileEnv envSource) map[string]string {
+	prefix := "TELESRV_PAYMENT_" + providerEnvSuffix(name) + "_"
+	settings := make(map[string]string)
+	add := func(key, value string, overwrite bool) {
+		if !strings.HasPrefix(key, prefix) {
+			return
+		}
+		suffix := strings.ToLower(strings.TrimPrefix(key, prefix))
+		if suffix == "" {
+			return
+		}
+		if _, exists := settings[suffix]; exists && !overwrite {
+			return
+		}
+		settings[suffix] = strings.TrimSpace(value)
+	}
+	// Process environment has the higher precedence.
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		add(key, value, true)
+	}
+	for key, value := range fileEnv {
+		add(key, value, false)
+	}
+	return settings
+}
+
 func normalizeDefaultCountryCode(raw string) (string, error) {
 	code := strings.ToUpper(strings.TrimSpace(raw))
 	if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
@@ -1823,6 +2148,128 @@ func validateTelegramLoginConfig(cfg Config) error {
 	return nil
 }
 
+// parseTONConfig reads the real-chain settings. TON defaults to disabled and
+// offline: leaving every TELESRV_TON_* variable unset keeps the wallet on the
+// local ledger. Parse errors and an invalid configuration fail startup even
+// while disabled, so a typo is not silently ignored until the day it is enabled.
+func parseTONConfig(env envSource) (ton.Config, bool, error) {
+	enabled := env.envBoolOr("TELESRV_TON_ENABLE", false)
+	cfg := ton.DefaultConfig()
+	if network := strings.ToLower(strings.TrimSpace(env.envOr("TELESRV_TON_NETWORK", string(ton.NetworkMainnet)))); network != "" {
+		cfg.Network = ton.Network(network)
+	}
+	cfg.UsePublicPool = env.envBoolOr("TELESRV_TON_USE_PUBLIC_POOL", true)
+	cfg.ConfigURL = strings.TrimSpace(env.envAllowEmptyOr("TELESRV_TON_CONFIG_URL", ""))
+	for _, raw := range env.envListOr("TELESRV_TON_LITESERVERS", nil) {
+		ep, err := ton.ParseEndpoint(raw)
+		if err != nil {
+			return ton.Config{}, false, err
+		}
+		cfg.Liteservers = append(cfg.Liteservers, ep)
+	}
+	cfg.ConnectTimeout = env.envDurationOr("TELESRV_TON_CONNECT_TIMEOUT", ton.DefaultConnectTimeout)
+	cfg.RequestTimeout = env.envDurationOr("TELESRV_TON_REQUEST_TIMEOUT", ton.DefaultRequestTimeout)
+	maxRetries, err := envIntStrict(env, "TELESRV_TON_MAX_RETRIES", 2)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	cfg.MaxRetries = maxRetries
+	cfg.RetryTimeout = env.envDurationOr("TELESRV_TON_RETRY_TIMEOUT", 4*time.Second)
+	forward, err := envInt64Strict(env, "TELESRV_TON_GAS_FORWARD_NANOTON", 0)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	sendMode, err := envIntStrict(env, "TELESRV_TON_GAS_SEND_MODE", 3)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	if sendMode < 0 || sendMode > 255 {
+		return ton.Config{}, false, fmt.Errorf("TELESRV_TON_GAS_SEND_MODE must be 0..255")
+	}
+	maxFee, err := envInt64Strict(env, "TELESRV_TON_GAS_MAX_FEE_NANOTON", 50_000_000)
+	if err != nil {
+		return ton.Config{}, false, err
+	}
+	cfg.Gas = ton.GasPolicy{
+		ForwardNanoton: forward,
+		SendMode:       uint8(sendMode),
+		Bounce:         env.envBoolOr("TELESRV_TON_GAS_BOUNCE", true),
+		Expiry:         env.envDurationOr("TELESRV_TON_GAS_EXPIRY", 60*time.Second),
+		MaxFeeNanoton:  maxFee,
+	}
+	cfg.GiftMarketAddress = strings.TrimSpace(env.envAllowEmptyOr("TELESRV_TON_GIFT_MARKET_ADDRESS", ""))
+	if err := cfg.Validate(); err != nil {
+		return ton.Config{}, false, fmt.Errorf("TELESRV_TON_*: %w", err)
+	}
+	return cfg, enabled, nil
+}
+
+// parseOnrampProviders reads the TELESRV_ONRAMP_PROVIDERS JSON array. An empty
+// value disables the on-ramp surface (the methods fail closed).
+func parseOnrampProviders(env envSource) ([]OnrampProviderConfig, error) {
+	raw := strings.TrimSpace(env.envAllowEmptyOr("TELESRV_ONRAMP_PROVIDERS", ""))
+	if raw == "" {
+		return nil, nil
+	}
+	var providers []OnrampProviderConfig
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&providers); err != nil {
+		return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS: %w", err)
+	}
+	seen := make(map[string]struct{}, len(providers))
+	for i, p := range providers {
+		if strings.TrimSpace(p.ID) == "" || strings.TrimSpace(p.Currency) == "" || len(p.Crypto) == 0 {
+			return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS[%d] needs id, currency and crypto", i)
+		}
+		if p.NanotonPerUnit < 0 {
+			return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS[%d].nanoton_per_unit must not be negative", i)
+		}
+		key := strings.ToLower(strings.TrimSpace(p.ID))
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("TELESRV_ONRAMP_PROVIDERS[%d] duplicates provider id %q", i, p.ID)
+		}
+		seen[key] = struct{}{}
+	}
+	return providers, nil
+}
+
+func envIntStrict(env envSource, key string, def int) (int, error) {
+	raw := strings.TrimSpace(env.envAllowEmptyOr(key, ""))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a base-10 integer: %w", key, err)
+	}
+	return n, nil
+}
+
+func envInt64Strict(env envSource, key string, def int64) (int64, error) {
+	raw := strings.TrimSpace(env.envAllowEmptyOr(key, ""))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a base-10 int64: %w", key, err)
+	}
+	return n, nil
+}
+
+func validateTONConfig(cfg Config) error {
+	if !cfg.TONEnabled {
+		return nil
+	}
+	// A real-chain wallet without server custody cannot sign a transfer, so
+	// enabling the chain without the wallet state directory is a half-state.
+	if cfg.WalletStateDir == "" {
+		return fmt.Errorf("TELESRV_TON_ENABLE requires TELESRV_WALLET_STATE_DIR")
+	}
+	return cfg.TON.Validate()
+}
+
 func validateWalletConfig(cfg Config) error {
 	if cfg.WalletInternalTransfers && cfg.StarGiftTONStartingGrant != 0 {
 		return fmt.Errorf("TELESRV_WALLET_INTERNAL_TRANSFERS requires TELESRV_STARGIFT_TON_STARTING_GRANT=0; per-account starting grants cannot be pooled through transfers")
@@ -1854,6 +2301,15 @@ func validateStarGiftConfig(cfg Config) error {
 	}
 	if cfg.StarGiftTONStartingGrant < 0 {
 		return fmt.Errorf("TELESRV_STARGIFT_TON_STARTING_GRANT must be non-negative")
+	}
+	if strings.TrimSpace(cfg.StartingGrantPepperFile) == "" {
+		return fmt.Errorf("TELESRV_STARS_STARTING_GRANT_PEPPER_FILE must not be empty")
+	}
+	if cfg.StartingGrantMaxPerAddress < 0 {
+		return fmt.Errorf("TELESRV_STARS_STARTING_GRANT_MAX_PER_ADDRESS must be non-negative")
+	}
+	if cfg.StartingGrantWindow <= 0 {
+		return fmt.Errorf("TELESRV_STARS_STARTING_GRANT_WINDOW must be positive")
 	}
 	if cfg.StarGiftTransferStars < 0 || cfg.StarGiftDropOriginalDetailsStars < 0 || cfg.StarGiftOfferMinStars < 0 {
 		return fmt.Errorf("TELESRV_STARGIFT_TRANSFER_STARS, TELESRV_STARGIFT_DROP_DETAILS_STARS and TELESRV_STARGIFT_OFFER_MIN_STARS must be non-negative")

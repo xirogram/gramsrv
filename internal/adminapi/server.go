@@ -37,6 +37,20 @@ type Config struct {
 	//		})
 	//	}
 	ScopedTokens []ScopedToken
+	// Payments is optional: when set, the payment-provider admin routes mount
+	// behind payments.manage and the panel can list providers/intents and run a
+	// reconciliation sweep.
+	Payments PaymentAdmin
+}
+
+// PaymentAdmin is the payment-provider surface exposed to the admin panel. It is
+// satisfied by app/paymentproviders.Service via structural typing, so the api
+// package does not depend on the concrete implementation.
+type PaymentAdmin interface {
+	Providers() []domain.PaymentProviderInfo
+	PaymentIntents(ctx context.Context, limit int) ([]domain.PaymentIntent, error)
+	ReconcileOnce(ctx context.Context) (int, error)
+	Retry(ctx context.Context, token string) (bool, error)
 }
 
 type Service interface {
@@ -190,6 +204,14 @@ type itemPricesService interface {
 	SetStarsRate(ctx context.Context, req admin.SetStarsRateRequest) (admin.CommandResult, error)
 }
 
+// storageService is the optional storage-maintenance capability. It is
+// type-asserted so the admin API's Service interface (and its test doubles)
+// stay unchanged when the feature is not wired.
+type storageService interface {
+	StorageOrphans(ctx context.Context) (domain.StorageOrphanReport, error)
+	PurgeStorageOrphans(ctx context.Context, req admin.PurgeStorageOrphansRequest) (admin.CommandResult, error)
+}
+
 func Start(ctx context.Context, cfg Config, svc Service, log *zap.Logger) (*http.Server, error) {
 	cfg.Addr = strings.TrimSpace(cfg.Addr)
 	if cfg.Addr == "" {
@@ -204,7 +226,7 @@ func Start(ctx context.Context, cfg Config, svc Service, log *zap.Logger) (*http
 	if log == nil {
 		log = zap.NewNop()
 	}
-	server := &Server{token: cfg.Token, scoped: cfg.ScopedTokens, svc: svc, log: log}
+	server := &Server{token: cfg.Token, scoped: cfg.ScopedTokens, svc: svc, payments: cfg.Payments, log: log}
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           server.routes(),
@@ -226,10 +248,11 @@ func Start(ctx context.Context, cfg Config, svc Service, log *zap.Logger) (*http
 }
 
 type Server struct {
-	token  string
-	scoped []ScopedToken
-	svc    Service
-	log    *zap.Logger
+	token    string
+	scoped   []ScopedToken
+	svc      Service
+	payments PaymentAdmin
+	log      *zap.Logger
 }
 
 func (s *Server) routes() http.Handler {
@@ -250,6 +273,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/accounts/debit-stars", s.authenticated(s.handleDebitStars))
 	mux.HandleFunc("POST /v1/accounts/resolve-by-phone", s.authenticated(s.handleResolveUserByPhone))
 	mux.HandleFunc("POST /v1/donations/chains/update", s.authorized(PermissionDonationsManage, s.handleUpdateDonationChain))
+	if s.payments != nil {
+		mux.HandleFunc("GET /v1/payments/providers", s.authorized(PermissionPaymentsManage, s.handlePaymentProviders))
+		mux.HandleFunc("GET /v1/payments/intents", s.authorized(PermissionPaymentsManage, s.handlePaymentIntents))
+		mux.HandleFunc("POST /v1/payments/reconcile", s.authorized(PermissionPaymentsManage, s.handlePaymentReconcile))
+		mux.HandleFunc("POST /v1/payments/intents/{token}/retry", s.authorized(PermissionPaymentsManage, s.handlePaymentIntentRetry))
+	}
 	mux.HandleFunc("GET /v1/item-prices", s.authorized(PermissionPricesManage, s.handleItemPrices))
 	mux.HandleFunc("POST /v1/item-prices/update", s.authorized(PermissionPricesManage, s.handleUpdateItemPrice))
 	mux.HandleFunc("POST /v1/item-prices/set-rate", s.authorized(PermissionPricesManage, s.handleSetStarsRate))
@@ -260,6 +289,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/accounts/set-username", s.authenticated(s.handleSetUsername))
 	mux.HandleFunc("GET /v1/accounts/{id}/avatar", s.authenticated(s.handleAccountAvatar))
 	mux.HandleFunc("GET /v1/media", s.authenticated(s.handleLiveMedia))
+	mux.HandleFunc("GET /v1/storage/orphans", s.authorized(PermissionStorageRead, s.handleStorageOrphans))
+	mux.HandleFunc("POST /v1/storage/purge", s.authorized(PermissionStorageManage, s.handlePurgeStorageOrphans))
 	mux.HandleFunc("POST /v1/accounts/set-profile", s.authenticated(s.handleSetProfile))
 	mux.HandleFunc("POST /v1/accounts/set-phone", s.authenticated(s.handleSetPhone))
 	mux.HandleFunc("POST /v1/accounts/set-login-email", s.authenticated(s.handleSetLoginEmail))
@@ -324,6 +355,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/collectible-usernames/delete", s.authenticated(s.handleDeleteCollectibleUsername))
 	mux.HandleFunc("GET /v1/collectible-usernames", s.authenticated(s.handleCollectibleUsernames))
 	mux.HandleFunc("GET /v1/collectible-usernames/{id}", s.authenticated(s.handleCollectibleUsername))
+	mux.HandleFunc("POST /v1/name-auctions/open", s.authenticated(s.handleOpenNameAuction))
+	mux.HandleFunc("POST /v1/name-auctions/bid", s.authenticated(s.handleBidNameAuction))
+	mux.HandleFunc("POST /v1/name-auctions/settle", s.authenticated(s.handleSettleNameAuction))
+	mux.HandleFunc("GET /v1/name-auctions", s.authenticated(s.handleNameAuctions))
+	mux.HandleFunc("GET /v1/name-auctions/{id}", s.authenticated(s.handleNameAuction))
+	mux.HandleFunc("GET /v1/name-auctions/{id}/bids", s.authenticated(s.handleNameAuctionBids))
 	mux.HandleFunc("POST /v1/collectible-phones/mint", s.authenticated(s.handleMintCollectiblePhone))
 	mux.HandleFunc("POST /v1/collectible-phones/update-price", s.authenticated(s.handleUpdateCollectiblePhonePrice))
 	mux.HandleFunc("POST /v1/collectible-phones/transfer", s.authenticated(s.handleTransferCollectiblePhone))
@@ -630,6 +667,34 @@ func (s *Server) handleAccountAvatar(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleStorageOrphans(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.svc.(storageService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "storage maintenance is not configured")
+		return
+	}
+	report, err := svc.StorageOrphans(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handlePurgeStorageOrphans(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.svc.(storageService)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "storage maintenance is not configured")
+		return
+	}
+	var req admin.PurgeStorageOrphansRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	result, err := svc.PurgeStorageOrphans(r.Context(), req)
+	writeCommandResult(w, result, err)
 }
 
 func (s *Server) handleLiveMedia(w http.ResponseWriter, r *http.Request) {
